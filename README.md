@@ -10,7 +10,7 @@
 A Volta port of the expert placement and dense weight optimizations from
 [schlambos/ninfer-nemochonk-3090](https://github.com/schlambos/ninfer-nemochonk-3090),
 rebased onto [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all)
-release 2026-12-18.18. Tool calls and vision work through the OpenAI
+12-18-2026 release .18. Tool calls and vision work through the OpenAI
 compatible server. No weights in this repo. You download the existing model
 artifact and run it with this runtime.
 
@@ -22,7 +22,7 @@ same prompts.
 
 | Config | Code decode | Prefill 32K | Tool calls | Vision |
 |---|---|---|---|---|
-| Upstream ninfer-all 2026-12-18.18 | 68.8 tok/s | 1,636 tok/s | pass | not run |
+| Upstream ninfer-all 12-18-2026 release .18 | 68.8 tok/s | 1,636 tok/s | pass | not run |
 | Upstream with MTP draft 2 | 59.8 tok/s | 1,629 tok/s | pass | not run |
 | **This port, dense mixed + lm-head-q6** | **82.1 tok/s** | **1,644 tok/s** | **pass** | not run |
 | This port, vision resident | 78.4 tok/s | not rerun | pass | correct, 0.79 s |
@@ -78,6 +78,8 @@ active per token. Model weights stay under the Mistral 5 Ecosystem
 Open-Weight License. Read it before commercial use.
 
 ## Build
+
+Exact upstream tag: `2026-12-18.18`.
 
 ```bash
 git clone https://github.com/onlinegill/ninfer-nemochonk-v100.git
@@ -163,7 +165,7 @@ Built for sm_70. V100 32 GB is tested. P100 and V100 16 GB are untested.
 ## Credits
 
 - [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all), the
-  runtime this is based on, release 2026-12-18.18.
+  runtime this is based on, 12-18-2026 release .18.
 - [schlambos/ninfer-nemochonk-3090](https://github.com/schlambos/ninfer-nemochonk-3090),
   the RTX 3090 optimizations ported here. Original commits keep their
   authorship in history.
