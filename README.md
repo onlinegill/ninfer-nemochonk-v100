@@ -16,8 +16,9 @@ artifact and run it with this runtime.
 
 ## Benchmarks
 
-Measured on one Tesla V100 32 GB, 64 GB system RAM, reasoning effort low,
-262,144 token context, experts in host memory. Same bench, same prompts.
+Measured 12-18-2026 on one Tesla V100 32 GB, 64 GB system RAM, reasoning
+effort low, 262,144 token context, experts in host memory. Same bench,
+same prompts.
 
 | Config | Code decode | Prefill 32K | Tool calls | Vision |
 |---|---|---|---|---|
