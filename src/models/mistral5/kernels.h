@@ -11,7 +11,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <initializer_list>
 
 namespace ninfer::models::mistral5::kernels {
 
@@ -42,23 +41,11 @@ template <class G>
 void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream);
 template <class G>
 void embed(const int* tokens, Weight embedding, float* streams, int n, cudaStream_t stream);
-// A write of the wide residual: each stream kept by its retention gate plus `update` (and `extra`,
-// when given) by its write gate.
-struct Write {
-    const Connection* connection = nullptr;
-    const B* update              = nullptr;
-    const B* extra               = nullptr;
-};
-// A read of the wide residual: the streams mixed by sigmoid(logit), normalized by `norm`, in `out`.
-struct Read {
-    Weight logit{}, norm{};
-    B* out = nullptr;
-};
-// The write (none without a connection), then up to two reads of the written streams, in one pass
-// a token: a layer's last write and the next layer's reads take one kernel.
 template <class G>
-void connect(float* streams, const Write& write, std::initializer_list<Read> reads, int n,
-             cudaStream_t stream);
+void read(const float* streams, Weight logit, Weight norm, B* x, int n, cudaStream_t stream);
+template <class G>
+void write(float* streams, const Connection& connection, const B* update, const B* extra, int n,
+           cudaStream_t stream);
 // The BF16 product of a wide call where cuBLAS multiplies no BF16 matrices (below sm_80): tiles of
 // the weights and the inputs, widened in `space` (product_space values), in FP32 SGEMMs. Token t's
 // rows start at value t * stride of `y`.
@@ -98,7 +85,7 @@ std::size_t expert_workspace_bytes(int n, int routes);
 template <class G>
 void narrow_experts(const Layer& layer, const void* const* table, int count, const int* ids,
                     const B* input, B* intermediate, B* products, int n, int routes,
-                    cudaStream_t stream);
+                    cudaStream_t stream, bool sparse = false);
 // The products of a call, narrow or grouped by its pairs.
 template <class G>
 void expert_products(const Layer& layer, const void* const* table, int count, const int* ids,
@@ -227,14 +214,34 @@ struct Projection {
 inline constexpr int projection_parts = 6, projection_tokens = 8;
 void project(const Projection* list, int count, const B* x, int cols, int n, cudaStream_t stream);
 
+// A --dense-bits matrix's code bytes and where its scales begin (codes first, scales from a
+// 256-byte boundary): 32 codes a block take 32 bytes at 8 bits, 24 at 6.
+inline constexpr std::int64_t rows_code_bytes(int bits, std::int64_t rows, int cols) {
+    return rows * (cols / 32) * (bits == 6 ? 24 : 32);
+}
+
+inline constexpr std::int64_t rows_scale_offset(int bits, std::int64_t rows, int cols) {
+    const std::int64_t bytes = rows_code_bytes(bits, rows, cols);
+    return (bytes + 255) & ~std::int64_t(255);
+}
+
+inline constexpr std::int64_t rows_bytes(int bits, std::int64_t rows, int cols) {
+    return rows_scale_offset(bits, rows, cols) + rows * (cols / 32) * 2;
+}
+
 // The bytes of `rows` rows of a matrix (an MXFP8 one's codes), and the BF16 words of rows
 // [first, first + rows) of an encoded one, for the products of a wide call.
 inline constexpr std::int64_t matrix_bytes(const Matrix& m, std::int64_t rows, int cols) {
+    if (m.bits) { return rows_bytes(m.bits, rows, cols); }
     return m.coded    ? rows * (cols / 256) * 400
            : m.scales ? rows * cols
                       : rows * cols * std::int64_t(sizeof(B));
 }
 
+// Rows [first, first + rows) of a coded or --dense-bits matrix as BF16 words.
 void decode(const Matrix& matrix, int first, int rows, int cols, B* out, cudaStream_t stream);
+
+// BF16 rows [rows][cols] to the --dense-bits layout in `packed` (rows_bytes of it), at load.
+void quantize_rows(const B* in, int rows, int cols, int bits, void* packed, cudaStream_t stream);
 
 } // namespace ninfer::models::mistral5::kernels

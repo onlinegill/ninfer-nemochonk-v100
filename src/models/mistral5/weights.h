@@ -51,16 +51,21 @@ using Weight = const void*;
 // (QType::MXFP8, RowSplit): an E4M3 code a value at `data`, then at `scales` one E8M0 exponent a
 // row's 32 values, the Nano release's quantization of its MQA, indexer query, dense and
 // shared-expert matrices.
+// A matrix in BF16 words, or in the same words in 12 bits each (QType::BF16_C12_G256), or
+// requantized at load (--dense-bits): codes of 32 values a block -- int8 (bits 8) or six bits
+// offset by 31 (bits 6) -- with `scales` the FP16 scale of every block, in Matrix's own buffer
+// after the codes.
 struct Matrix {
     Weight data{};
     bool coded          = false;
     std::int64_t values = 0; // rows times columns
     Weight scales{};         // MXFP8 only
+    int bits            = 0;       // --dense-bits: the codes' width, 8 or 6; 0: stored form
 
     explicit operator bool() const { return data; }
 
     // Not BF16 words: a wide call's products read the matrix decoded to them.
-    bool encoded() const { return coded || scales; }
+    bool encoded() const { return coded || scales || bits; }
 };
 
 struct Connection {

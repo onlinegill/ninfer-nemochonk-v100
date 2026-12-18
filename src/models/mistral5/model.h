@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/device_buffer.h"
 #include "core/weight.h"
 #include "models/mistral5/weights.h"
 #include "models/expert_banks.h"
@@ -62,6 +63,8 @@ struct Model {
     std::optional<Drafter> mtp;
     std::vector<Layer> layers;
     std::vector<ExpertBanks> banks;
+    // The --dense-bits matrices' device buffers (codes, then their scales).
+    std::vector<DeviceBuffer> dense_storage;
     int recurrent = 0, attention = 0, routed = 0;
 
     // Expert parallelism with the routed experts on the devices: rank r holds owners[bank][r] of
@@ -92,6 +95,9 @@ struct Model {
 bool is_mistral5(const artifact::Reader& reader);
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
                             ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
+                            const std::filesystem::path& routing_profile,
+                            std::optional<std::uint64_t> expert_cache_bytes,
+                            std::uint32_t max_context, int dense_bits, bool head_q6,
                             bool mtp, bool draft_head, bool vision, bool stream_vision,
                             bool host_embedding, DeviceContext& device,
                             const StartupObserver* observer,

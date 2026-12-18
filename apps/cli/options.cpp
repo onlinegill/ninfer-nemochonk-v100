@@ -301,15 +301,11 @@ std::string usage_text(const char* argv0) {
            "                                Flint and DeepSeek-V4.1)\n"
            "  --draft-min-p P               draft probability floor 0..1 for Flash-Next MTP,\n"
            "                                DFlash2 and DSpine; Gemma 4 MTP, DSpark and\n"
-           "                                DSpine; Flint and DeepSeek-V4.1 DSpine;\n"
-           "                                Inkling 2 DSpark, DFlash2 and DSpine; and\n"
-           "                                Mistral 5 Nano MTP. Verify through the first\n"
-           "                                draft at or below P. Default 0 with --spec, 0.5\n"
-           "                                for automatic Flash-Next MTP, Inkling 2 DSpark\n"
-           "                                and Nano MTP with RAM or disk experts\n"
-           "                                (0.8 on Turing), 0.7 for automatic DFlash2, 0.9\n"
-           "                                for automatic MTP of six drafts (Qwen4-35B-A3B,\n"
-           "                                Gemma 4 26B-A4B).\n"
+           "                                DSpine; Flint and DeepSeek-V4.1 DSpine; and\n"
+           "                                Inkling 2 DSpark, DFlash2 and DSpine. Verify\n"
+           "                                through the first draft at or below P. Default\n"
+           "                                0 with --spec, 0.5 for automatic Flash-Next MTP\n"
+           "                                or Inkling 2 DSpark, 0.7 for automatic DFlash2.\n"
            "  --draft-confidence C          dspark: verify drafts while their confidence is\n"
            "                                at least C, 0..1 (default 0.5; 0 keeps every draft)\n"
            "  --draft-experts N             dspark: each drafter block keeps its N most routed\n"
@@ -335,11 +331,9 @@ std::string usage_text(const char* argv0) {
            "  --lookup-ngram N              context-lookup drafting: the last N tokens are\n"
            "                                matched against the sequence so far and what\n"
            "                                followed is proposed, alone (Flint, Hy4-Flash,\n"
-           "                                DeepSeek-V4.1, Inkling 2, Mistral 5 Nano) or\n"
-           "                                where the drafter's proposal would be (default\n"
-           "                                0: off; without --spec 8 on Flint and beside the\n"
-           "                                MTP of Qwen4-35B-A3B, Gemma 4 26B-A4B and\n"
-           "                                Mistral 5 Nano)\n"
+           "                                DeepSeek-V4.1, Inkling 2) or where the drafter's\n"
+           "                                proposal would be (default 0: off; without\n"
+           "                                --spec 8 on Flint and beside Qwen4-35B-A3B's MTP)\n"
            "  --lookup-draft-tokens N       drafts a context lookup proposes a round, apart\n"
            "                                from --draft-tokens: 1..63 on Flash-Next's family\n"
            "                                (past 15 with device-resident GGUF experts on\n"
@@ -348,6 +342,10 @@ std::string usage_text(const char* argv0) {
            "                                Inkling 2, DeepSeek-V4.1 and Hy4-Flash)\n"
            "\n"
            "PRECISION & KERNELS (off by default)\n"
+           "  --dense-bits 6|8|mixed        Mistral 5 Nano: store the dense matrices at 6 or 8\n"
+           "                                bits a weight while loading (mixed: 6 for the wide\n"
+           "                                matrices, 8 for the rest); frees device memory for\n"
+           "                                the expert cache at some perplexity\n"
            "  --lm-head-q4 | --lm-head-q6   store the output head as Q4 or Q6 while loading\n"
            "  --embedding-q4 | --embedding-q6\n"
            "                                store the token embedding as Q4 or Q6 while\n"
@@ -637,6 +635,17 @@ Options parse_arguments(const std::vector<std::string>& arguments,
         } else if (product::switch_option(arg, "full-draft-head", [&](bool on) {
                        options.speculative.proposal_head = on ? ProposalHead::Full : ProposalHead::Auto;
                    })) {
+        } else if (arg == "--dense-bits") {
+            const std::string text(value(arg));
+            if (text == "6") {
+                options.dense_bits = 6;
+            } else if (text == "8") {
+                options.dense_bits = 8;
+            } else if (text == "mixed") {
+                options.dense_bits = -1;
+            } else {
+                throw std::invalid_argument("--dense-bits takes 6, 8 or mixed (Mistral 5 Nano)");
+            }
         } else if (product::switch_option(arg, "lm-head-q4",
                                           [&](bool on) { options.lm_head_q4 = on; })) {
         } else if (product::switch_option(arg, "lm-head-q6",

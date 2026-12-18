@@ -1,0 +1,15 @@
+NInfer NemoChonk V100
+Copyright the NInfer contributors
+
+This product includes software developed by the iamwavecut/ninfer-all
+project (https://github.com/iamwavecut/ninfer-all), licensed under the
+Apache License, Version 2.0.
+
+Expert placement, dense weight, and decode kernel optimizations are ported
+from schlambos/ninfer-nemochonk-3090
+(https://github.com/schlambos/ninfer-nemochonk-3090), also Apache 2.0.
+Original commit authorship is preserved in the project history where
+available and credited in README.md.
+
+Model weights are not included in this repository. The NemoChonk Nano
+model is by Mistral AI under the Mistral 5 Ecosystem Open-Weight License.

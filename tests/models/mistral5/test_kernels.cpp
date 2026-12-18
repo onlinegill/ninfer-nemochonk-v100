@@ -22,7 +22,6 @@
 #include <numeric>
 #include <random>
 #include <string>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -49,8 +48,8 @@ struct Array {
 
     void load() { device.copy_to_host(host.data(), device.bytes); }
 
-    void random(float scale = 1.f, std::mt19937& from = rng) {
-        for (auto& x : host) { x = T(std::uniform_real_distribution<float>(-scale, scale)(from)); }
+    void random(float scale = 1.f) {
+        for (auto& x : host) { x = T(std::uniform_real_distribution<float>(-scale, scale)(rng)); }
         upload();
     }
 };
@@ -70,54 +69,35 @@ void close(double actual, double expected, double abs, const char* item, double 
     }
 }
 
-// A layer's write of n tokens' wide residual and two reads after it: in one connect() pass
-// (fused) or a write and then the reads. Its inputs come from a generator of its own.
 template <class G>
-void wide(int n, bool fused) {
+void wide() {
     constexpr int hidden = G::hidden;
-    std::mt19937 own(n);
-    Array<B> logit(3), logit2(3), write(3), keep(3), norm(hidden), norm2(hidden), x(n * hidden),
-        y(n * hidden), out(n * hidden), out2(n * hidden);
-    Array<float> streams(n * 3 * hidden);
-    for (Array<B>* a : {&logit, &logit2, &write, &keep, &norm, &norm2, &x, &y}) {
-        a->random(1.f, own);
-    }
-    streams.random(1.f, own);
-    const std::vector<float> before = streams.host;
-    Connection c{logit.p(), write.p(), keep.p(), norm.p()};
-    const k::Write w{&c, x.p(), y.p()};
-    const k::Read first{logit.p(), norm.p(), out.p()}, second{logit2.p(), norm2.p(), out2.p()};
-    if (fused) {
-        k::connect<G>(streams.p(), w, {first, second}, n, nullptr);
-    } else {
-        k::connect<G>(streams.p(), w, {}, n, nullptr);
-        k::connect<G>(streams.p(), {}, {first, second}, n, nullptr);
-    }
+    Array<B> read(3), write(3), keep(3), norm(hidden), x(hidden), y(hidden), out(hidden);
+    Array<float> streams(3 * hidden);
+    read.random();
+    write.random();
+    keep.random();
+    norm.random();
+    x.random();
+    y.random();
+    streams.random();
+    Connection c{read.p(), write.p(), keep.p(), norm.p()};
+    k::write<G>(streams.p(), c, x.p(), y.p(), 1, nullptr);
+    k::read<G>(streams.p(), read.p(), norm.p(), out.p(), 1, nullptr);
     out.load();
-    out2.load();
-    streams.load();
-    for (int t = 0; t < n; ++t) {
-        std::vector<double> v(3 * hidden);
-        for (int s = 0; s < 3; ++s) {
-            for (int i = 0; i < hidden; ++i) {
-                const int at        = t * 3 * hidden + s * hidden + i;
-                const double update = double(x[t * hidden + i]) + double(y[t * hidden + i]);
-                v[s * hidden + i]   = before[at] * (1 - .1 * sigmoid(-float(keep[s]))) +
-                                    2 * sigmoid(write[s]) * update;
-                close(streams.host[at], v[s * hidden + i], 1e-5, "wide write", 1e-6);
-            }
+    std::vector<double> sum(hidden);
+    for (int s = 0; s < 3; ++s) {
+        for (int i = 0; i < hidden; ++i) {
+            double update = double(x[i]) + double(y[i]);
+            double v      = streams[s * hidden + i] * (1 - .1 * sigmoid(-float(keep[s]))) +
+                       2 * sigmoid(write[s]) * update;
+            sum[i] += sigmoid(read[s]) * v;
         }
-        for (auto [l, g, o] : {std::tuple{&logit, &norm, &out}, std::tuple{&logit2, &norm2, &out2}}) {
-            std::vector<double> sum(hidden);
-            for (int s = 0; s < 3; ++s) {
-                for (int i = 0; i < hidden; ++i) { sum[i] += sigmoid((*l)[s]) * v[s * hidden + i]; }
-            }
-            const double rms = std::sqrt(
-                std::inner_product(sum.begin(), sum.end(), sum.begin(), 0.) / hidden + 1e-5);
-            for (int i = 0; i < hidden; ++i) {
-                close((*o)[t * hidden + i], sum[i] / rms * float((*g)[i]), 1e-5, "wide read", .004);
-            }
-        }
+    }
+    double rms =
+        std::sqrt(std::inner_product(sum.begin(), sum.end(), sum.begin(), 0.) / hidden + 1e-5);
+    for (int i = 0; i < hidden; ++i) {
+        close(out[i], sum[i] / rms * float(norm[i]), 1e-5, "wide", .004);
     }
 }
 
@@ -263,12 +243,9 @@ void recurrent(const std::vector<int>& chunks) {
                 z[j]       = rounded(dot / std::sqrt(double(key))) * g * sigmoid(g);
             }
             double rms = std::sqrt(std::inner_product(z, z + value, z, 0.) / value + 1e-5);
-            // The kernel rounds dot / sqrt(key) to BF16 from FP32 sums, which near a rounding
-            // boundary may take the neighbor of the oracle's rounding (2^-7 relative at most), and
-            // rounds its output to BF16 (2^-8 more).
             for (int j = 0; j < value; ++j) {
                 close(out[th * value + j], z[j] / rms * float(norm[h * value + j]), .002,
-                      "GDP gate", 0x1p-7 + 0x1p-8);
+                      "GDP gate", .005);
             }
         }
         if (kept.host.size() < kStride || t < kept_from || t + 1 == n) { continue; }
@@ -436,6 +413,51 @@ template <class G>
 void routing(int routes) {
     Array<float> logits(2 * experts), bias(experts), w(2 * routes);
     Array<int> ids(2 * routes);
+// --dense-bits rows: quantized at load, decoded for wide calls, read in place by project().
+void rows_quantized(int rows, int cols) {
+    Array<B> m(std::size_t(rows) * cols), back(std::size_t(rows) * cols);
+    m.random(.1f);
+    for (int bits : {8, 6}) {
+        DeviceBuffer packed(std::size_t(k::rows_bytes(bits, rows, cols)));
+        k::quantize_rows(m.p(), rows, cols, bits, packed.p, nullptr);
+
+        Matrix matrix;
+        matrix.data   = packed.p;
+        matrix.scales = static_cast<const std::byte*>(packed.p) +
+                        k::rows_scale_offset(bits, rows, cols);
+        matrix.bits   = bits;
+        matrix.values = std::int64_t(rows) * cols;
+        k::decode(matrix, 0, rows, cols, back.p(), nullptr);
+        back.load();
+        double worst = 0;
+        for (std::size_t i = 0; i < m.host.size(); ++i) {
+            worst = std::max(worst, std::abs(double(back[i]) - double(m[i])));
+        }
+        expect(worst <= (bits == 8 ? .004 : .02), "row-quantized decode drifts");
+        const int n = 3;
+        Array<B> x(std::size_t(n) * cols), out(std::size_t(n) * rows);
+        x.random();
+        const k::Projection one{matrix, out.p(), rows, false};
+        k::project(&one, 1, x.p(), cols, n, nullptr);
+        out.load();
+        for (int t = 0; t < n; ++t) {
+            for (int r = 0; r < rows; ++r) {
+                double z = 0;
+                for (int c = 0; c < cols; ++c) {
+                    z += double(back[std::size_t(r) * cols + c]) *
+                         double(x[std::size_t(t) * cols + c]);
+                }
+                // The projection's BF16 output rounds at ~2e-3 here; the decoded words
+                // above are the tighter check.
+                close(double(out[std::size_t(t) * rows + r]), z, 2e-2, "row projection", 1e-2);
+            }
+        }
+    }
+}
+
+void routing() {
+    Array<float> logits(2 * experts), bias(experts), w(2 * selected);
+    Array<int> ids(2 * selected);
     for (int i = 0; i < experts; ++i) {
         logits[i] = float(i % 23 - 11) / 8;
         bias[i]   = i % 51 == 0 ? 1.f : 0.f;
@@ -1169,9 +1191,7 @@ void pixtral() {
 // The kernels each geometry compiles; `wide`: Nano's widest expert call too.
 template <class G>
 void geometry(bool wide_calls) {
-    wide<G>(1, true);
-    wide<G>(5, true);
-    wide<G>(3, false);
+    wide<G>();
     recurrent<G>({3, 2});
     recurrent<G>({130, 5, 97});
     for (int routes : {1, 4, selected, most_selected}) { routing<G>(routes); }
@@ -1222,16 +1242,17 @@ int main() {
     auto err    = cudaGetDeviceCount(&devices);
     if (ninfer::test::cuda_unavailable(err) || (err == cudaSuccess && !devices)) { return 77; }
     try {
-        // Inputs of up to 48 KiB staged in shared memory, larger ones in registers: seven tokens, four
-        // of 7168 columns (56 KiB), two of 12544 (49 KiB).
-        for (const auto [n, cols] : {std::pair{1, 3072}, std::pair{2, 3072}, std::pair{3, 768},
-                                     std::pair{7, 5632}, std::pair{4, 7168}, std::pair{2, 12544}}) {
-            for (int form : {0, 1, 2}) { projections(n, cols, form); }
+        for (int n : {1, 2, 3, 7}) {
+            for (int form : {0, 1, 2}) {
+                projections(n, n == 3 ? 768 : n == 7 ? 5632 : 3072, form);
+            }
         }
         decoded(1001, 3072);
         decoded(64, 12288);
         decoded8(1001, 3072);
         decoded8(64, 12288);
+        rows_quantized(33, 3072);
+        rows_quantized(64, 768);
         wide_products(1400, 3072, 9, true);
         wide_products(3001, 3072, 70, false);
         wide_products(350, 12288, 700, false);

@@ -321,101 +321,68 @@ __global__ void __launch_bounds__(128)
     }
 }
 
-// A few pairs, those with an expert (an ID of -1: another stage's pair): block (row tile, pair), 32
-// rows of one expert. Only the block of an expert's first pair in the call computes, for that pair
-// and every later one routed to the same expert, two at a time: a tile of the expert's weights then
-// leaves memory once a call rather than once a pair (the tokens of a verification route to many of
-// the same experts). Thread (row, quarter) holds eight of the row's 32 columns modulo 32 as FP32
-// sums of their own for each pair, which end in one fixed tree; it loads the codes of kAhead blocks
-// at a time. The CPU's rows (cpu_rows.h) are these bit for bit: every weight is exact, and each sum
-// one fused operation a column.
-template <int K, int N, bool Up>
+// A few pairs, those with an expert (an ID of -1: another stage's pair): block (row tile, pair),
+// rows of one expert against one input. Thread (row, quarter) holds eight of the row's 32 columns
+// modulo 32 as FP32 sums of their own, which end in one fixed tree; it loads the codes of kAhead
+// blocks at a time. The CPU's rows (cpu_rows.h) are these bit for bit: every weight is exact, and
+// each sum one fused operation a column.
+template <int K, int N, bool Up, int Tile = 32>
 __global__ void __launch_bounds__(128)
     narrow_kernel(Weight base, const void* const* table, int count, const int* __restrict__ ids,
                   const B* __restrict__ x, B* __restrict__ y, int routes) {
-    constexpr int kSteps = K / kCols, kStride = kSteps * kBlock, kAhead = 8, kTile = 32, kTogether = 2;
+    constexpr int kSteps = K / kCols, kStride = kSteps * kBlock, kAhead = 8, kTile = Tile;
     static_assert(kSteps % kAhead == 0 && N % kTile == 0);
-    __shared__ __align__(16) B xs[kTogether][K];
-    __shared__ int list[grouped_pairs], members;
-    const int tid = threadIdx.x, pair = blockIdx.y, pairs = int(gridDim.y), e = ids[pair];
+    __shared__ __align__(16) float xs[K];
+    const int tid = threadIdx.x, pair = blockIdx.y, e = ids[pair];
     if (e < 0) { return; }
-    bool seen = false;
-    for (int q = tid; q < pair; q += 128) { seen |= ids[q] == e; }
-    if (__syncthreads_or(seen)) { return; } // an earlier pair's block computes this one
-    if (tid < 32) {
-        int c = 0;
-        for (int first = pair; first < pairs; first += 32) {
-            const int q          = first + tid;
-            const bool same      = q < pairs && ids[q] == e;
-            const unsigned found = __ballot_sync(0xffffffffU, same);
-            if (same) { list[c + __popc(found & ((1U << tid) - 1))] = q; }
-            c += __popc(found);
-        }
-        if (!tid) { members = c; }
-    }
-    __syncthreads();
     const int row = blockIdx.x * kTile + (tid >> 2), quarter = tid & 3;
+    const auto* from =
+        reinterpret_cast<const uint2*>(x + std::int64_t(Up ? pair / routes : pair) * K);
     const auto* w = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
                           : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
     w += row * kStride;
-    for (int done = 0; done < members; done += kTogether) {
-        const int now = min(kTogether, members - done);
-        for (int g = 0; g < now; ++g) {
-            const int p      = list[done + g];
-            const auto* from = reinterpret_cast<const uint4*>(x + std::int64_t(Up ? p / routes : p) * K);
-            for (int i = tid; i < K / 8; i += 128) { reinterpret_cast<uint4*>(xs[g])[i] = from[i]; }
-        }
-        __syncthreads();
-        float acc[kTogether][2][4] = {};
-        for (int first = 0; first < kSteps; first += kAhead) {
-            unsigned low[kAhead], high[kAhead], scale[kAhead];
+    for (int i = tid; i < K / 4; i += kTile * 4) {
+        const uint2 bits = from[i];
+        const float2 a = pair_of(bits.x), b = pair_of(bits.y);
+        reinterpret_cast<float4*>(xs)[i] = {a.x, a.y, b.x, b.y};
+    }
+    float acc[2][4] = {};
+    __syncthreads();
+    for (int first = 0; first < kSteps; first += kAhead) {
+        unsigned low[kAhead], high[kAhead], scale[kAhead];
 #pragma unroll
-            for (int i = 0; i < kAhead; ++i) {
-                const auto* block = w + (first + i) * kBlock;
-                const auto at     = reinterpret_cast<std::uintptr_t>(block + 1 + 4 * quarter);
-                low[i]            = *reinterpret_cast<const unsigned*>(at & ~std::uintptr_t(3));
-                high[i]           = *reinterpret_cast<const unsigned*>((at + 3) & ~std::uintptr_t(3));
-                scale[i]          = *block;
-            }
-#pragma unroll
-            for (int i = 0; i < kAhead; ++i) {
-                const auto at        = reinterpret_cast<std::uintptr_t>(w + (first + i) * kBlock + 1);
-                const unsigned codes = __funnelshift_rc(low[i], high[i], 8 * (unsigned(at) & 3));
-                const float s        = block_scale(scale[i]);
-#pragma unroll
-                for (int half = 0; half < 2; ++half) {
-                    unsigned a, b;
-                    codes_bf16(codes, 4 * half, a, b);
-                    const float2 p = pair_of(a), q = pair_of(b);
-                    const float v0 = __fmul_rn(p.x, s), v1 = __fmul_rn(p.y, s),
-                                v2 = __fmul_rn(q.x, s), v3 = __fmul_rn(q.y, s);
-#pragma unroll
-                    for (int g = 0; g < kTogether; ++g) {
-                        if (g < now) {
-                            const uint2 in = *reinterpret_cast<const uint2*>(
-                                &xs[g][(first + i) * kCols + 16 * half + 4 * quarter]);
-                            const float2 c = pair_of(in.x), d = pair_of(in.y);
-                            acc[g][half][0] = __fmaf_rn(v0, c.x, acc[g][half][0]);
-                            acc[g][half][1] = __fmaf_rn(v1, c.y, acc[g][half][1]);
-                            acc[g][half][2] = __fmaf_rn(v2, d.x, acc[g][half][2]);
-                            acc[g][half][3] = __fmaf_rn(v3, d.y, acc[g][half][3]);
-                        }
-                    }
-                }
-            }
+        for (int i = 0; i < kAhead; ++i) {
+            const auto* block = w + (first + i) * kBlock;
+            const auto at     = reinterpret_cast<std::uintptr_t>(block + 1 + 4 * quarter);
+            low[i]            = *reinterpret_cast<const unsigned*>(at & ~std::uintptr_t(3));
+            high[i]           = *reinterpret_cast<const unsigned*>((at + 3) & ~std::uintptr_t(3));
+            scale[i]          = *block;
         }
 #pragma unroll
-        for (int g = 0; g < kTogether; ++g) {
-            float sum = ((acc[g][0][0] + acc[g][1][0]) + (acc[g][0][1] + acc[g][1][1])) +
-                        ((acc[g][0][2] + acc[g][1][2]) + (acc[g][0][3] + acc[g][1][3]));
-            sum += __shfl_xor_sync(0xffffffffU, sum, 1);
-            sum += __shfl_xor_sync(0xffffffffU, sum, 2);
-            if (g < now && !quarter) {
-                y[std::int64_t(list[done + g]) * N + row] =
-                    __float2bfloat16_rn(Up ? expert_relu2(sum) : sum);
+        for (int i = 0; i < kAhead; ++i) {
+            const auto at        = reinterpret_cast<std::uintptr_t>(w + (first + i) * kBlock + 1);
+            const unsigned codes = __funnelshift_rc(low[i], high[i], 8 * (unsigned(at) & 3));
+            const float s        = block_scale(scale[i]);
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const float4 v = *reinterpret_cast<const float4*>(
+                    &xs[(first + i) * kCols + 16 * half + 4 * quarter]);
+                unsigned a, b;
+                codes_bf16(codes, 4 * half, a, b);
+                const float2 p = pair_of(a), q = pair_of(b);
+                acc[half][0] = __fmaf_rn(__fmul_rn(p.x, s), v.x, acc[half][0]);
+                acc[half][1] = __fmaf_rn(__fmul_rn(p.y, s), v.y, acc[half][1]);
+                acc[half][2] = __fmaf_rn(__fmul_rn(q.x, s), v.z, acc[half][2]);
+                acc[half][3] = __fmaf_rn(__fmul_rn(q.y, s), v.w, acc[half][3]);
             }
         }
-        __syncthreads(); // the next pairs' inputs replace these
+    }
+    float sum = ((acc[0][0] + acc[1][0]) + (acc[0][1] + acc[1][1])) +
+                ((acc[0][2] + acc[1][2]) + (acc[0][3] + acc[1][3]));
+    sum += __shfl_xor_sync(0xffffffff, sum, 1);
+    sum += __shfl_xor_sync(0xffffffff, sum, 2);
+    if (!quarter) {
+        y[std::int64_t(pair) * N + row] = __float2bfloat16_rn(Up ? expert_relu2(sum) : sum);
     }
 }
 
@@ -537,12 +504,19 @@ void map_ids(int* ids, const int* map, int count, cudaStream_t stream) {
 template <class G>
 void narrow_experts(const Layer& l, const void* const* table, int count, const int* ids,
                     const B* input, B* intermediate, B* products, int n, int routes,
-                    cudaStream_t stream) {
+                    cudaStream_t stream, bool sparse_stage) {
     constexpr int latent = G::latent, width = G::width;
     narrow_kernel<latent, width, true><<<dim3(width / 32, n * routes), 128, 0, stream>>>(
         l.w1, table, count, ids, input, intermediate, routes);
-    narrow_kernel<width, latent, false><<<dim3(latent / 32, n * routes), 128, 0, stream>>>(
-        l.w2, table, count, ids, intermediate, products, routes);
+    // The sparse missing-expert stage has only a few live pairs: spread its 768-row down
+    // projection across more SMs. The resident stage keeps the wider tile.
+    if (n == 1 && sparse_stage) {
+        narrow_kernel<width, latent, false, 16><<<dim3(latent / 16, routes), 64, 0, stream>>>(
+            l.w2, table, count, ids, intermediate, products, routes);
+    } else {
+        narrow_kernel<width, latent, false><<<dim3(latent / 32, n * routes), 128, 0, stream>>>(
+            l.w2, table, count, ids, intermediate, products, routes);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -604,7 +578,7 @@ void grouped_experts(const Layer& l, const void* const* table, int count, const 
                                cudaStream_t);                                                     \
     template void gather_rows<G>(const B*, B*, const int*, int, int, int, int, cudaStream_t);     \
     template void narrow_experts<G>(const Layer&, const void* const*, int, const int*, const B*,  \
-                                    B*, B*, int, int, cudaStream_t);                              \
+                                    B*, B*, int, int, cudaStream_t, bool);                              \
     template std::size_t expert_workspace_bytes<G>(int, int);                                     \
     template void grouped_experts<G>(const Layer&, const void* const*, int, const int*,           \
                                      const B*, B*, B*, void*, int, int, cudaStream_t);

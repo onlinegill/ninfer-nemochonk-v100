@@ -28,8 +28,9 @@
 #include <atomic>
 #include <cmath>
 #include <numeric>
+#include <cstdlib>
+#include <string_view>
 #include <stdexcept>
-#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -126,14 +127,6 @@ struct Core {
     // back when a sequence needs more rows and takes it again when one is reset.
     bool growing = false;
     static constexpr std::size_t kKvHeadroom = std::size_t(256) << 20;
-    // What the device keeps free beside the planned memory, as the other own families do: room for
-    // the CUDA graphs where this run captures them, else for the kernels CUDA loads at their first
-    // launch (lazy module loading), which a prompt or reply reaches after startup.
-    static constexpr std::size_t kGraphReserve  = std::size_t(320) << 20;
-    static constexpr std::size_t kKernelReserve = std::size_t(256) << 20;
-    [[nodiscard]] std::size_t launch_reserve() const {
-        return options.cuda_graphs ? kGraphReserve : kKernelReserve;
-    }
     std::uint64_t kv_fixed = 0; // the bytes that do not grow
     std::atomic<std::uint64_t> kv_backed{0};
     std::vector<Sequence> sequences;
@@ -530,7 +523,8 @@ struct Core {
         if (options.expert_parallel) { plan_ranges(); }
         span_tokens = plan_span();
         if (m.coded) {
-            const std::int64_t band = m.head.coded ? std::int64_t(kHeadRows) * hidden : 0;
+            const std::int64_t band =
+                (m.head.coded || m.head.bits) ? std::int64_t(kHeadRows) * hidden : 0;
             const std::int64_t span = span_tokens > n ? layer_values() : 0;
             reserve(words, std::max({m.coded_values, band, span}) * sizeof(B));
         }
@@ -552,19 +546,17 @@ struct Core {
             }
             plan_place();
         }
-        {
-            // The rows that grow later need their memory too (the elastic cache gives it back,
-            // but what else the device holds must leave room for all of them), and the device
-            // keeps launch_reserve() free beside the workspace, with every expert on it too.
+        if (growing) {
+            // The rows that grow later need their memory too: the elastic cache gives it back, but
+            // what else the device holds must leave room for all of them.
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
-            const std::uint64_t keep = launch_reserve() + (growing ? kKvHeadroom : 0);
+            const std::uint64_t keep = ExpertDeliveryOptions{}.keep_free_bytes + kKvHeadroom;
             if (unbacked() + keep > free) {
                 throw DeviceMemoryExhausted(
                     "Mistral 5: " + std::to_string(unbacked() >> 20) +
-                    " MiB of growing attention caches and " + std::to_string(keep >> 20) +
-                    " MiB kept free for CUDA graphs and kernel loading need more than the " +
-                    std::to_string(free >> 20) +
+                    " MiB of attention caches and " + std::to_string(keep >> 20) +
+                    " MiB kept free need more than the " + std::to_string(free >> 20) +
                     " MiB free beside the workspace; lower --max-concurrency or --max-context");
             }
         }
@@ -574,17 +566,12 @@ struct Core {
             ExpertDeliveryOptions transport;
             transport.pair_capacity = options.prefill_chunk * routes;
             transport.top_k         = routes;
-            // Nano's cache halves its counts every four decode passes where the other families keep
-            // 95% of them, so a reply's routes displace a long prompt's sooner. RTX 3090, host
-            // experts, two drafts a round: 91.5 -> 100.2 tok/s over 256 new tokens after 64,000
-            // prompt tokens, 101.9 -> 105.6 over 512 after 4,096; the same answers and rounds, 14%
-            // fewer admissions, 2-3% fewer bytes copied. Flash keeps 95%: not measured.
-            if constexpr (std::is_same_v<G, Nano>) { transport.tier.decay = 0.5F; }
             transport.cache_bytes   = options.expert_cache_bytes;
             // A growing cache's next positions come from the headroom before the expert cache has
             // to give memory back.
-            transport.keep_free_bytes = launch_reserve() + (growing ? kKvHeadroom : 0);
+            if (growing) { transport.keep_free_bytes += kKvHeadroom; }
             transport.elastic = growing;
+            transport.lock_primed   = options.expert_lock;
             transport.disk          = options.disk;
             transport.device_waits  = options.cuda_graphs;
             const float dma_share   = options.expert_dma_share.value_or(0.F);
@@ -703,7 +690,7 @@ struct Core {
             return mapped;
         };
         if (need) {
-            const std::uint64_t keep = launch_reserve();
+            const std::uint64_t keep = ExpertDeliveryOptions{}.keep_free_bytes;
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
             if (free < need + keep) { delivery->shrink_cache(need + keep - free); }
@@ -840,9 +827,8 @@ struct Core {
         const std::uint64_t bank = expert_slot() * held, all = bank * model.banks.size();
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        const std::uint64_t fixed = launch_reserve() + (growing ? kKvHeadroom : 0) +
-                                    chunk * span_row + 2 * bank +
-                                    options.expert_cache_bytes.value_or(0);
+        const std::uint64_t fixed = ExpertDeliveryOptions{}.keep_free_bytes + chunk * span_row +
+                                    2 * bank + options.expert_cache_bytes.value_or(0);
         if (free <= fixed) { return chunk; }
         const std::uint64_t room = free - fixed, cache = options.expert_cache_bytes.value_or(room);
         if (cache >= all) { return chunk; }
@@ -887,7 +873,7 @@ struct Core {
             const std::uint32_t tokens = std::min(options.max_context, chunks * chunk);
             if (tokens <= chunk) { continue; }
             const std::uint64_t extra = std::uint64_t(tokens - chunk) * span_row + words;
-            if (2 * (extra + launch_reserve()) <= free) { return tokens; }
+            if (2 * (extra + ExpertDeliveryOptions{}.keep_free_bytes) <= free) { return tokens; }
         }
         return chunk;
     }
@@ -1304,7 +1290,7 @@ struct Core {
                                        routes, on);
             from.await(on);
             kernels::narrow_experts<G>(l, table, count, c.missing_ids, x, intermediate, products, n,
-                                       routes, on);
+                                       routes, on, true);
         } else {
             from.await(on);
             kernels::expert_products<G>(l, table, count, ids, x, intermediate, products, workspace,
@@ -1561,54 +1547,38 @@ struct Core {
         // Beside the forked experts a verification's kernels leave the memory nothing to read ahead
         // with: two drafts on an RTX PRO 6000 ran 202 tok/s with it and 206 without.
         reads_ahead      = ahead && n <= (forked ? 1 : ahead->columns());
-        // A layer's last write waits for the next layer's reads and runs in their kernel, when the
-        // call takes the layers in one chunk; a chunked call writes at each layer's end.
-        const bool carries     = n == chunk;
-        kernels::Write pending = {};
-        const auto connect     = [&](float* residual, std::initializer_list<kernels::Read> reads,
-                                 int n) {
-            kernels::connect<G>(residual, pending, reads, n, stream);
-            pending = {};
-        };
         const auto layer = [&](const Layer& l, float* residual, const int* at, int n, int limit) {
             if (l.kind == 'M') {
                 read_ahead({{l.q, gdp_q}, {l.k, gdp_k}, {l.v, gdp_v}, {l.gate, gdp_out}});
             } else if (l.kind != '-') {
                 read_ahead({{l.q, attention_width}, {l.k, 256}, {l.v, 256}});
             }
-            const kernels::Read mixer_input{l.mixer.read, l.mixer.norm, x},
-                ffn_input{l.ffn.read, l.ffn.norm, x};
             if (l.bank >= 0) {
-                // The experts' and the next block's readers see the same residual; neither the
-                // routing nor the forked experts touch x. Overlap the expert transfer with the
-                // mixer and the shared MLP.
-                connect(residual, {{l.shortcut, l.pre_norm, routed}, l.kind != '-' ? mixer_input : ffn_input},
-                        n);
+                // Both readers see the same pre-mixer residual. Overlap the expert
+                // transfer with the mixer and the shared MLP.
+                kernels::read<G>(residual, l.shortcut, l.pre_norm, routed, n, stream);
                 if (forked) {
                     fork_experts(l, routed, n);
                 } else {
                     route(l, routed, down, n);
                 }
-            } else {
-                connect(residual, {l.kind != '-' ? mixer_input : ffn_input}, n);
             }
             if (l.kind != '-') {
+                kernels::read<G>(residual, l.mixer.read, l.mixer.norm, x, n, stream);
                 mixer(l, parts, x, y, tmp, n, at, limit);
-                pending = {&l.mixer, y, nullptr};
-                if (l.bank >= 0) { connect(residual, {ffn_input}, n); }
+                kernels::write<G>(residual, l.mixer, y, nullptr, n, stream);
+                if (l.bank < 0) { return; }
             }
-            if (l.kind == '-' || l.bank >= 0) {
-                feed_forward(l, x, y, tmp, n);
-                if (l.bank >= 0) {
-                    if (forked) {
-                        join_experts();
-                    } else {
-                        routed_experts(l, down, x, routed, tmp, n);
-                    }
+            kernels::read<G>(residual, l.ffn.read, l.ffn.norm, x, n, stream);
+            feed_forward(l, x, y, tmp, n);
+            if (l.bank >= 0) {
+                if (forked) {
+                    join_experts();
+                } else {
+                    routed_experts(l, down, x, routed, tmp, n);
                 }
-                pending = {&l.ffn, y, l.bank >= 0 ? routed : nullptr};
             }
-            if (!carries) { connect(residual, {}, n); }
+            kernels::write<G>(residual, l.ffn, y, l.bank >= 0 ? routed : nullptr, n, stream);
         };
         keeps_decoded = model.coded && n > chunk;
         for (const Layer& l : model.layers) {
@@ -1625,9 +1595,8 @@ struct Core {
             const int m = std::min(chunk, n - row), kept = row + m == n ? rows : 0;
             const int outputs = model.mtp ? m : kept;
             if (!outputs) { continue; }
-            const kernels::Read readout{model.readout, model.norm, x};
-            if (pending.connection && outputs < n) { connect(residual, {}, n); }
-            connect(residual + std::int64_t(row + m - outputs) * 3 * hidden, {readout}, outputs);
+            kernels::read<G>(residual + std::int64_t(row + m - outputs) * 3 * hidden, model.readout,
+                          model.norm, x, outputs, stream);
             if (model.mtp) {
                 for (std::size_t i = 0; i < parts.size(); ++i) {
                     const Part& part = parts[i];
@@ -1647,7 +1616,6 @@ struct Core {
                        static_cast<B*>(logits.p) + first * vocab, vocab, hidden, kept);
             }
         }
-        if (pending.connection) { connect(residual, {}, n); }
         if (reads_ahead) { ahead->join(stream); }
         reads_ahead = false;
     }
@@ -2032,9 +2000,14 @@ void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std
 }
 
 void Executor::score(std::uint32_t slot, Tokens input, std::size_t first, const LogitRows& take) {
-    score_chunks(input, std::min(kMaxLogitRows, options().prefill_chunk), {&take, first},
+    // Exercise the one-token generation path, including the unscored overlap of a sliding
+    // window. Keep the prompt workspace and cache sized exactly as in a normal launch.
+    const char* mode = std::getenv("NINFER_M5_SCORE");
+    const bool decode = mode && std::string_view(mode) == "narrow";
+    const auto chunk = decode ? 1U : std::min(kMaxLogitRows, options().prefill_chunk);
+    score_chunks(input, chunk, {&take, first},
                  [&](Tokens part, std::uint32_t rows) {
-                     forward(slot, part, rows);
+                     forward(slot, part, decode ? 1U : rows);
                      return rows ? logits(rows) : Tensor{};
                  });
 }
