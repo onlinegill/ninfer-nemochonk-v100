@@ -1,10 +1,10 @@
 # NInfer NemoChonk V100
 
-**Mistral 5 Nano (NemoChonk-Nano-95B-A7B) at 82 tok/s on a single Tesla V100 32 GB.**
+**Mistral 5 Nano (NemoChonk-Nano-95B-A7B) at 83.6 tok/s on a single Tesla V100 32 GB.**
 
 ![GPU](https://img.shields.io/badge/GPU-Tesla%20V100%2032GB-76b900)
 ![CUDA](https://img.shields.io/badge/CUDA-12.9%20sm__70-blue)
-![Decode](https://img.shields.io/badge/decode-82.1%20tok%2Fs-brightgreen)
+![Decode](https://img.shields.io/badge/decode-83.6%20tok%2Fs-brightgreen)
 ![License](https://img.shields.io/badge/code-Apache--2.0-lightgrey)
 
 A Volta port of the expert placement and dense weight optimizations from
@@ -26,8 +26,18 @@ same prompts.
 | Upstream with MTP draft 2 | 59.8 tok/s | 1,629 tok/s | pass | not run |
 | **This port, dense mixed + lm-head-q6** | **82.1 tok/s** | **1,644 tok/s** | **pass** | not run |
 | This port, vision resident | 78.4 tok/s | not rerun | pass | correct, 0.79 s |
+| This port, vision overlay, host cache 2048 | 80.9 tok/s | 1,640 tok/s | pass | correct, 0.99 s |
+| **This port, vision overlay + MTP draft 3, min p 0.5** | **83.6 tok/s** | **1,637 tok/s** | **pass** | **correct, 1.00 s** |
 
-That is 19% faster decode than upstream on the same card. In a real agent
+The last two rows are from a later sweep on 12-18-2026 with the same
+bench. Prefill at 3K tokens was 990 tok/s with vision overlay, up from
+913 tok/s with vision resident. Prefill at 32K was about the same,
+1,639 vs 1,620 tok/s. Moving vision out of resident memory and cutting
+host cache from 4096 to 2048 MiB grew the expert cache from 17,956 to
+20,860 MiB and placed experts from 5,631 to 6,542. Vision replies got
+about 0.2 s slower per image. We took that trade.
+
+That is 22% faster code decode than upstream on the same card. In a real agent
 session at about 70K context we observed 69 to 70 tok/s with a 70% prefix
 cache hit rate.
 
@@ -46,10 +56,10 @@ different memory budget, same family of optimizations.
   port adds the decode path and unified projection modes.
 - Decode kernel work ported from the 3090 fork: funnel shift 6-bit loader,
   Tile16 sparse down-projection, CPU spin pool cleanup, launch bounds.
-- Expert pinning by routing profile plus `--expert-lock`. Honest note:
-  in our runs the lock held 0 profile experts because of a pinning size
-  assumption mismatch. The measured gain comes from dense bits and kernels,
-  not locking. Fixing the assumption is open work.
+- Expert pinning by routing profile plus `--expert-lock`. The startup
+  log says locked 0 profile experts in our runs. We checked the code.
+  That line counts placed experts with no host copy, and all 5,631 placed
+  experts were also host pinned, so none were stranded. It is not a bug.
 
 Skipped on purpose: the fork KV lending change. Upstream already grows KV
 with an elastic expert cache, which covers the same ground.
@@ -103,7 +113,7 @@ pinned third party archives the build expects.
 
 ## Run
 
-Best measured config, text and tool calls:
+Best measured config. This is the one we run, vision included:
 
 ```bash
 ./build-v100/apps/ninfer-serve \
@@ -119,14 +129,13 @@ Best measured config, text and tool calls:
   --dense-bits mixed \
   --lm-head-q6 \
   --expert-host-mib 48000 \
-  --host-cache-mib 4096
+  --host-cache-mib 2048 \
+  --vision --vision-residency overlay \
+  --spec mtp --draft-tokens 3 --draft-min-p 0.5
 ```
 
-Vision adds two flags and costs a few tok/s:
-
-```bash
-  --vision --vision-residency resident
-```
+Vision resident cost us decode and prefill in the sweep above.
+Overlay keeps vision working and gives the VRAM back to experts.
 
 Then point any OpenAI compatible client at `http://localhost:8090/v1` and
 select model `nemochonk-nano`. Structured output constrains tool calls and
@@ -137,9 +146,16 @@ JSON responses with a grammar, which is what makes agent tool use reliable.
 - Context: the model is native 1M, this runtime artifact caps at 262,144
   tokens. That is a runtime limit, not a model limit.
 - Reasoning cannot be turned fully off on this model. Low is the practical
-  floor and what we benchmarked.
-- MTP speculative decoding measured slower on V100 in our bench, 59.8 vs
-  68.8 tok/s upstream. Leave it at the default.
+  floor and what we benchmarked. Asking for reasoning effort none still
+  left 11 to 17 reasoning tokens on short replies in our test, even for a
+  one word answer. Plan for that floor on simple calls.
+- MTP needs tuning on V100. Upstream draft 2 measured slower, 59.8 vs
+  68.8 tok/s. In our sweep on this port, spec none was 64.9 tok/s,
+  draft 1 was 72.5, draft 2 with min p 0.3 was 80.0, and draft 3 with
+  min p 0.5 was 83.6 against an 80.9 baseline. Acceptance was lower at
+  draft 3, 71.8% vs 80.1%, and it still won on code. Run
+  `scripts/mtp-sweep.sh` on your card before trusting our pick. Lookup
+  drafts cap at 7 for this model. 8 fails at startup.
 - The dense config is the supported path. Running this port without
   `--dense-bits` failed warmup in our test with a non-finite draft
   confidence error.
