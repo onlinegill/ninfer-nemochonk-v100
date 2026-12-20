@@ -72,7 +72,7 @@ single long request can land on text the drafter predicts better or worse. On th
 request at a time, a wide round kept 4.9 drafts against 4.4 at a fixed 15, and wide rounds right
 after narrow ones kept 5.7, so the narrow rounds leave the drafter's context intact.
 
-The Flash-Next, Gemma 4, Flint, Mistral 5, DeepSeek-V4.1 and Inkling 2 Engines verify a round's
+The Flash-Next, Gemma 4, Flint, Mistral 5, Muse Glimmer, DeepSeek-V4.1 and Inkling 2 Engines verify a round's
 rows packed at their own widths: a request verifies its anchor and the drafts it can take (its own
 extent after the draft floor, a lookup's length, and its output budget), not the widest request's.
 A round where a request gathers logprobs keeps every request at the round's width. With
@@ -95,8 +95,11 @@ The Inkling 2 Engine also times a lone DSpark or DFlash2 request's rounds agains
 long context a round can cost more than the tokens it keeps save. It keeps decayed sums of the
 tokens committed and the seconds spent in the running mode; after a run of steps it runs the other
 mode for a few (4 plain steps, or 8 rounds while the request decodes plainly, after one warm-up
-step each) and switches when that mode committed tokens more than 3% faster. The first run is 16
-steps; a probe that keeps the mode doubles the next run up to 1,024 steps, or quadruples it up to
+step each) and switches when that mode committed tokens more than 3% faster. Plain steps that beat
+the rounds by less than 25% run only once they also beat 8 rounds timed after the probe (after one
+warm-up round): a reply's first rounds after a short prompt wait for experts the device cache does
+not hold yet and draft narrower than its later ones (Mistral 5 Nano on an RTX 3090: 79.8 tok/s in
+the first 16 rounds, 113 to 172 later, 82.6 in plain steps). The first run is 16 steps; a probe that keeps the mode doubles the next run up to 1,024 steps, or quadruples it up to
 4,096 when the probed mode trailed by more than 25%, and a switch starts again from 64. A plain step
 only slows down as the context grows, so while rounds lead the plain rate last measured by more
 than 10% the plain probe is skipped. Plain steps still write the drafter's caches, so a round can
@@ -104,8 +107,8 @@ follow any plain step, and both modes commit the target's own tokens, so the tex
 A new request starts with drafts.
 
 Steps of several requests go through the same gate, one for each count of decoding requests up to
-eight, in the Qwen3.5 Programs' MTP rounds and in the Flash-Next, Gemma 4, Flint, Mistral 5,
-DeepSeek-V4.1, Hy4-Flash and Inkling 2 Engines: a step is timed when every decoding request takes
+eight, in the Qwen3.5 Programs' MTP rounds and in the Flash-Next, Gemma 4, Flint, Mistral 5, Muse
+Glimmer, DeepSeek-V4.1, Hy4-Flash and Inkling 2 Engines: a step is timed when every decoding request takes
 it and nothing else runs beside, and the count runs plain steps while those commit tokens faster
 than rounds. How a card's rounds grow with the rows they verify sets the count from which plain
 steps win (on an RTX 3090 Qwen4-35B-A3B's MTP rounds win for one and two requests and lose at four

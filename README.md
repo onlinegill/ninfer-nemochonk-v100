@@ -1,20 +1,39 @@
 # NInfer NemoChonk V100
 
-**Mistral 5 Nano (NemoChonk-Nano-95B-A7B) at 83.6 tok/s on a single Tesla V100 32 GB.**
+**Mistral 5 Nano (NemoChonk-Nano-95B-A7B) up to 96.4 tok/s refactor / 89.2 tok/s code decode on a single Tesla V100 32 GB.**
 
 ![GPU](https://img.shields.io/badge/GPU-Tesla%20V100%2032GB-76b900)
 ![CUDA](https://img.shields.io/badge/CUDA-12.9%20sm__70-blue)
-![Decode](https://img.shields.io/badge/decode-83.6%20tok%2Fs-brightgreen)
+![Decode](https://img.shields.io/badge/decode-89.2--96.4%20tok%2Fs-brightgreen)
 ![License](https://img.shields.io/badge/code-Apache--2.0-lightgrey)
 
 A Volta port of the expert placement and dense weight optimizations from
 [schlambos/ninfer-nemochonk-3090](https://github.com/schlambos/ninfer-nemochonk-3090),
 rebased onto [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all)
-12-18-2026 release .18. Tool calls and vision work through the OpenAI
+commit `47d3a96b6` (12-20-2026, 252 commits ahead of release `2026-12-18.18`). Tool calls and vision work through the OpenAI
 compatible server. No weights in this repo. You download the existing model
 artifact and run it with this runtime.
 
 ## Benchmarks
+
+### 12-20-2026 Merge + N-gram Lookup A/B (Tesla V100 32 GB)
+
+Greedy `300 tok`, `temp=0.0`, port `8090`, vision overlay, 262,144 token context,
+experts in host memory (`--spec mtp --draft-tokens 3 --draft-min-p 0.5`). Server decode
+rates reported by `ninfer-serve`:
+
+| Prompt | MTP only (`eec5d15d1`) | + `--lookup-ngram 5` (`eec5d15d1`) | Merged `47d3a96b6` + `--lookup-ngram 5` | Gain vs. pre-merge |
+| --- | --- | --- | --- | --- |
+| Code (TS debounce) | 61.0 tok/s | 64.6 tok/s | **89.2 tok/s** | **+38.1%** (+46.2% vs. MTP only) |
+| Refactor (TS intervals) | 73.3 tok/s | 78.3 tok/s | **96.4 tok/s** | **+23.1%** (+31.5% vs. MTP only) |
+| Prose (SSD wear leveling) | 61.9 tok/s | 60.6 tok/s | **80.7 tok/s** | **+33.2%** (+30.4% vs. MTP only) |
+
+Speculation stats on the merged binary:
+- Code: mixed speculation accepted 149/280 (53.2%), ngram 3/7 (1 round), TTFT 812 ms.
+- Refactor: mixed speculation accepted 161/277 (58.1%), ngram 12/28 (4 rounds), TTFT 1.3 s.
+- Prose: MTP accepted 127/298 (42.6%), TTFT 696 ms.
+
+### 12-18-2026 Initial Port Sweep (Tesla V100 32 GB)
 
 Measured 12-18-2026 on one Tesla V100 32 GB, 64 GB system RAM, reasoning
 effort low, 262,144 token context, experts in host memory. Same bench,
@@ -46,6 +65,37 @@ at 256K context on an RTX 3090 24 GB with 32 GB RAM. Different card,
 different memory budget, same family of optimizations.
 
 ## What changed
+
+### 12-20-2026 Upstream Merge (`47d3a96b6`, 252 commits)
+
+Merged upstream `47d3a96b6` into `v100-port` (`eec5d15d1`) and enabled
+`--lookup-ngram 5`. Key upstream improvements driving the +23% to +38% decode
+speedup on V100:
+
+- **`src/models/mistral5/experts.cu`**: new `narrow_kernel` processes two pairs per
+  expert with shared-memory warp staging.
+- **`src/models/mistral5/projection.cu`**: shared-memory input staging (`bool S`)
+  with 4-warp blocks (`kWarps<S>`) for higher SM occupancy.
+- **Expert delivery & host paging**: copy-back cap of 4 MiB/decode call (PR #1088),
+  huge-page pinning requests and two 8 MiB staging halves (PR #1080), and updated
+  Mistral 5 history / empty-reasoning / pooled-KV-warmup fixes (PR #1122, #1120, #1090).
+- **8 conflicted files resolved cleanly** while keeping all V100 port features:
+  - `src/core/expert_delivery.h`: kept `lock_primed` alongside upstream `residents`,
+    `staging_bytes = 16 MiB`, and `direct_bytes = 128 MiB`.
+  - `src/models/mistral5/kernels.h`: kept `bool sparse = false` on `narrow_experts`
+    plus both `quantize_rows` and upstream `round_q8_0`.
+  - `src/models/mistral5/model.h`, `src/models/mistral5/model.cpp`,
+    `src/runtime/engine/mistral5_core.cpp`: merged `locked_bytes` with V100 port
+    parameters (`routing_profile`, `expert_cache_bytes`, `max_context`, `dense_bits`,
+    `head_q6`) and kept `order_pinned_experts` before `artifact::materialize`.
+  - `src/models/mistral5/experts.cu`: adopted upstream's new 2-pair shared-memory
+    `narrow_kernel` (keeping the `sparse_stage` parameter as unused for caller compatibility).
+  - `src/models/mistral5/projection.cu`: unified `enum class Form { Words, Coded, Q8, Q6, Mxfp8 }`
+    with `Columns<Form::Q8/Q6>` and `quantize_rows` alongside upstream's shared-memory
+    input staging (`bool S`) and `round_q8_0`.
+  - `tests/models/mistral5/test_kernels.cpp`: kept both `rows_quantized` and `q8_rows`.
+
+### Base V100 Port Features (from 12-18-2026)
 
 - `--dense-bits mixed`: dense and shared matrices are requantized at load
   into compact 6-bit and 8-bit layouts. Frees VRAM for the expert cache,
@@ -89,7 +139,7 @@ Open-Weight License. Read it before commercial use.
 
 ## Build
 
-Exact upstream tag: `2026-12-18.18`.
+Based on upstream commit `47d3a96b6` (12-20-2026).
 
 ```bash
 git clone https://github.com/onlinegill/ninfer-nemochonk-v100.git
@@ -131,7 +181,8 @@ Best measured config. This is the one we run, vision included:
   --expert-host-mib 48000 \
   --host-cache-mib 2048 \
   --vision --vision-residency overlay \
-  --spec mtp --draft-tokens 3 --draft-min-p 0.5
+  --spec mtp --draft-tokens 3 --draft-min-p 0.5 \
+  --lookup-ngram 5
 ```
 
 Vision resident cost us decode and prefill in the sweep above.
@@ -181,7 +232,7 @@ Built for sm_70. V100 32 GB is tested. P100 and V100 16 GB are untested.
 ## Credits
 
 - [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all), the
-  runtime this is based on, 12-18-2026 release .18.
+  runtime this is based on, commit `47d3a96b6` (12-20-2026, 252 commits ahead of release `2026-12-18.18`).
 - [schlambos/ninfer-nemochonk-3090](https://github.com/schlambos/ninfer-nemochonk-3090),
   the RTX 3090 optimizations ported here. Original commits keep their
   authorship in history.

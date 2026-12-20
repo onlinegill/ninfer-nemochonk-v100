@@ -58,9 +58,8 @@ attaches Jason Titus's loop adapter, which runs blocks 24-35 a second time a tok
   prompt rows the output depends on ([below](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#the-prefill-tail)), prefix reuse across turns and
   requests with
   host-memory images ([below](#prefix-reuse)), branched reads for
-  [typed decisions](https://iamwavecut.github.io/ninfer-all/docs/decisions.html#typed-decisions) (a choice of at most 26 options and a box grid of
-  at most 26 values: the tokenizer groups digits, so a label of several digits cannot be read a
-  digit at a time), structured output, streaming, log probabilities,
+  [typed decisions](https://iamwavecut.github.io/ninfer-all/docs/decisions.html#typed-decisions)
+  (wide choices use letter-digit codes when the tokenizer groups digits), structured output, streaming, log probabilities,
   causal scoring (`ninfer-perplexity`; a window that does not start with `<｜begin▁of▁sentence｜>`
   gets it in front), and the model's DSML tool calls returned as OpenAI tool calls, under the
   tool's JSON Schema when it is `strict` and beside a response format:
@@ -91,7 +90,9 @@ attaches Jason Titus's loop adapter, which runs blocks 24-35 a second time a tok
   GGUF, [below](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#the-dspark-drafter)) drafts with `--spec dspark`: up to 5 tokens a round
   (`--draft-tokens`, 1 to 5), kept while the drafter's confidence is at least `--draft-confidence`
   (0.5 by default), verified by the target in one pass of decode rows. Its tokens and log
-  probabilities are plain decoding's.
+  probabilities are plain decoding's. Without `--spec` such an artifact drafts with it while one
+  request decodes, with device experts or host experts
+  ([measurements](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#the-dspark-drafter)).
 - **Speculative decoding by context lookup.** Without `--spec`, `--lookup-ngram N` proposes what
   followed the last N tokens' earlier occurrence in the sequence (up to `--lookup-draft-tokens`, 3
   by default, at most 7): the occurrence the sequence was already copying while it still matches,
@@ -442,7 +443,12 @@ On a 24 GB card with host experts the GPU holds the 6.0 GiB of dense weights, tw
 (7.1 GiB), a 1.3 GiB workspace, the latent caches (40 MiB at 32,768 tokens of context) and an
 expert cache that takes the rest (7.9 GiB on an RTX 4090, of which a prompt span borrows up to
 1.3 GiB while it runs); the host pins 106.7 GiB of experts. With disk experts the host pins 138 MiB
-of transfer buffers and the experts' pages sit in the OS page cache.
+of transfer buffers and the experts' pages sit in the OS page cache. `ninfer-serve --kv-page-budget N`
+keeps every sequence's compressed rows in one pool of N MiB instead of one `--max-context` cache
+each ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
+Without it, sequences whose caches cannot all reach `--max-context` share the room there is: 32 or
+64 of 1,048,576 positions start on an RTX 4090 with host experts and the Engram table
+([Shared growing caches](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-growing-caches)).
 
 ## Expert residency
 
@@ -588,7 +594,9 @@ positions) reads images with `--vision`:
 - **The tower.** 32 blocks of width 1,024 (16 heads of 64, a SwiGLU MLP of width 2,816, a 2D RoPE
   over the patch grid) attend over all of an image's patches; after the final norm the aligner
   projects each 3 × 3 cell of patches through a GELU into the text model's width of 5,120. The
-  matrices multiply BF16 inputs into FP32 sums.
+  matrices multiply BF16 inputs into FP32 sums; the attention runs in the dense flash kernel,
+  without a score matrix. On an RTX 3090 a 1,280x960 image (6,348 patches) took 0.27 s, against
+  0.88 s with cuBLAS products around a separate softmax.
 - **The text model.** The span's rows take the place of the tokens' embeddings. The router adds the
   release's image routing bias at those positions, and the Engram neither adds rows there nor
   looks back past them: an n-gram that would reach into an image starts after it.

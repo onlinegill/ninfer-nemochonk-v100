@@ -8,10 +8,12 @@
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/pinned_block.h"
 #include "runtime/engine/weight_values.h"
 
 #include <algorithm>
 #include <iterator>
+#include <optional>
 #include <set>
 #include <string_view>
 
@@ -165,12 +167,20 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         }
     }
     auto model = load(reader, options.artifact_path, options.expert_residency, hybrid.host_bytes,
-                      hybrid.routing_profile, options.expert_cache_bytes, options.max_context,
-                      options.dense_bits, options.lm_head_q6, mtp, draft_head,
+                      hybrid.locked_bytes, hybrid.routing_profile, options.expert_cache_bytes,
+                      options.max_context, options.dense_bits, options.lm_head_q6, mtp, draft_head,
                       options.enable_vision, stream_vision, host_embedding, device,
                       &options.startup_observer, split, counts);
     device.synchronize();
     materialize.complete();
+    // --lora: the adapters' directions for the executor, and what the frontend resolves a
+    // request's `lora` scales and cache identity from.
+    std::optional<models::mistral5::LoadedLora> lora;
+    std::shared_ptr<const models::qwen3_5::Steering> steering;
+    if (!options.lora_adapters.empty()) {
+        lora.emplace(models::mistral5::load_lora(options.lora_adapters, *model));
+        steering = std::make_shared<const models::qwen3_5::Steering>(lora->steering);
+    }
     const auto free_bytes = [] {
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
@@ -193,7 +203,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                  .media_cache_bytes        = options.media_cache_bytes,
                                  .media_live_bytes         = options.media_live_bytes,
                                  .media_preprocess_threads = options.media_preprocess_threads,
-                                 .vision_max_merged_tokens = cells}),
+                                 .vision_max_merged_tokens = cells,
+                                 .steering                 = steering}),
         .executor           = nullptr,
         .capacity           = options.max_context,
         .free_after_weights = free_bytes(),
@@ -204,6 +215,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.max_context   = options.max_context;
     run.kv_form       = form;
     run.sealed_kv     = options.kv_cache;
+    run.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     run.image_cells   = cells;
     run.sequences     = options.max_concurrency;
     run.mtp_tokens    = spec.draft_tokens;
@@ -225,25 +237,52 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                                        options);
     run.expert_route_bias  = hybrid.route_bias;
     run.expert_route_bias_prompts = hybrid.route_bias_prompts;
+    run.fast_prefill              = options.fast_prefill;
+    if (lora) {
+        run.lora = std::make_shared<const models::mistral5::Lora>(std::move(lora->edits));
+        instance->default_lora =
+            models::qwen3_5::resolve_lora_scales(lora->steering, std::nullopt);
+        instance->default_lora_key =
+            models::qwen3_5::lora_identity(lora->steering, instance->default_lora);
+    }
     if (!model->banks.empty()) {
         const std::vector<std::size_t> widths(model->banks.size(), experts);
         run.profile = models::expert_profile(hybrid.routing_profile, reader.artifact_id(),
                                              "mistral5", widths, reader.directory().expert_counts);
     }
-    // Experts on the GPU take chunks of up to 8192 tokens: each expert then multiplies four times
-    // the rows a launch. Host and disk experts keep 2048, whose routes size the transfer buffers
-    // that would otherwise come out of the expert cache.
-    const std::uint32_t widest = model->banks.empty() ? 8192U : 2048U;
-    const auto ceiling = std::min({widest, options.prefill_chunk ? options.prefill_chunk : widest,
+    // A prompt takes chunks of up to 8192 tokens, so each expert multiplies four times the rows of a
+    // 2048-token chunk a launch, and every expert placement computes the same bits. Beside an elastic
+    // cache of host or disk experts, a chunk wider than 2048 tokens borrows its workspace from the
+    // cache while it runs. RTX 5090, host experts, no drafts, a 64,000-token prompt: the first token
+    // after 5.79 instead of 6.77 s. --prefill-chunk takes up to 8192.
+    const auto ceiling = std::min({8192U, options.prefill_chunk ? options.prefill_chunk : 8192U,
                                    std::max(256U, options.max_context)});
-    for (auto chunk = ceiling;; chunk = std::max(256U, chunk / 2)) {
-        run.prefill_chunk = chunk;
-        try {
-            instance->executor = std::make_unique<Executor>(*model, device, run);
-            break;
-        } catch (const DeviceMemoryExhausted&) {
-            if (chunk <= 256) { throw; }
+    // Where the sequences' growing caches do not all reach max_context even at the narrowest
+    // chunk, they share the room there is (Options::share_context), as Qwen3.8-Flash-Next's
+    // sequences share their sparse-attention KV: a request waits for the rows of its prompt and
+    // output. Drafts the Engine chose go first (Engine::construct). A KV page pool
+    // (--kv-page-budget) takes the place of the growing caches, and its budget is the room.
+    const bool chosen_drafts =
+        options.speculative.automatic && options.speculative.backend != SpeculativeBackend::None;
+    std::string unshared;
+    for (run.share_context = false;; run.share_context = true) {
+        for (auto chunk = ceiling;; chunk = std::max(256U, chunk / 2)) {
+            run.prefill_chunk = chunk;
+            try {
+                instance->executor = std::make_unique<Executor>(*model, device, run);
+                break;
+            } catch (const DeviceMemoryExhausted& error) {
+                if (chunk > 256) { continue; }
+                if (run.share_context || chosen_drafts || run.sequences < 2 ||
+                    model->banks.empty() || options.expert_cache_bytes ||
+                    options.kv_page_budget_mib) {
+                    throw;
+                }
+                unshared = error.what();
+                break;
+            }
         }
+        if (instance->executor) { break; }
     }
     program.complete();
     StartupPhaseScope warm(options.startup_observer, StartupPhase::CudaGraphPrepare);
@@ -261,12 +300,46 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         run.sequences, run.prefill_chunk, spans.c_str(), double(memory.kv_bytes) / 1048576,
         memory.kv_grows ? " at most, growing with the sequences beside an elastic expert cache" : "",
         double(memory.experts.cache_bytes) / 1048576);
+    if (instance->executor->shared_bytes()) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
+                           "Mistral 5: %u sequences of %u positions do not fit (%s); they share "
+                           "the attention caches of %u positions, and a request waits for the rows "
+                           "of its prompt and output",
+                           run.sequences, run.max_context, unshared.c_str(),
+                           instance->executor->shared_positions());
+    }
+    if (const auto& stored = model->storage_stats(); stored.files_bytes > 0) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5: host experts %.0f MiB pinned, %.0f MiB read from the "
+                           "artifact's files%s",
+                           double(stored.pinned_bytes) / 1048576,
+                           double(stored.files_bytes) / 1048576,
+                           pinned_block_end_note(stored).c_str());
+    }
     if (memory.vision_window_bytes) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Mistral 5: image encoder blocks in pinned memory (%.0f MiB), "
                            "streamed through a %.0f MiB window",
                            double(memory.vision_pinned_bytes) / 1048576,
                            double(memory.vision_window_bytes) / 1048576);
+    }
+    if (const auto& lora = instance->executor->options().lora) {
+        for (std::uint32_t id = 0; id < lora->adapters; ++id) {
+            std::size_t directions = 0, sites = 0;
+            for (const auto& layer : lora->sites) {
+                for (const models::mistral5::LoraSite& site : layer) {
+                    const auto count = std::size_t(std::count(
+                        lora->owners.begin() + site.first,
+                        lora->owners.begin() + site.first + site.count, std::int32_t(id)));
+                    directions += count;
+                    sites += count != 0 ? 1 : 0;
+                }
+            }
+            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                               "Mistral 5: LoRA adapter %u removes %zu directions at %zu sites, "
+                               "scale %g unless a request chooses",
+                               id, directions, sites, double(instance->default_lora[id]));
+        }
     }
     if (const auto ranges = instance->executor->expert_ranges(); !ranges.empty()) {
         std::string list;

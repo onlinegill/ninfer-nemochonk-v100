@@ -126,6 +126,7 @@ namespace {
 template <class G>
 std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesystem::path& path,
                                ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
+                               std::optional<std::uint64_t> locked_bytes,
                                const std::filesystem::path& routing_profile,
                                std::optional<std::uint64_t> expert_cache_bytes,
                                std::uint32_t max_context, int dense_bits, bool head_q6,
@@ -533,13 +534,6 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
             const std::uint64_t planned = plan.device_capacity(0);
-            // What the executor then takes: a fixed part (workspace, layer banks, the cache's
-            // reserve) and the sequence state, which grows with the context. Measured on an
-            // RTX 3090: the state was 382 MiB at 64K tokens and 1366 MiB at 256K (5248 bytes a
-            // token and 54 MiB), and 5632 MiB in all left no hot expert without a place at 64K.
-            // Free memory already excludes the re-packed dense weights. The two prefill
-            // banks can lend slots during decode, but are not permanent homes. Allow for
-            // allocation rounding, and never subtract the short-context KV loan here.
             constexpr std::uint64_t kFixed = 5344ULL << 20, kStateBytesPerToken = 5248;
             const std::uint64_t after = kFixed + kStateBytesPerToken * max_context +
                                         (mtp ? (64ULL << 20) + 1280ULL * max_context : 0);
@@ -555,7 +549,8 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
                              {.profile = routing_profile, .cache_bytes = assumed});
     }
     out.backing = artifact::materialize(reader, std::move(plan), device, observer, nullptr,
-                                        {.files_after_bytes = host_bytes});
+                                        {.files_after_bytes  = host_bytes,
+                                         .locked_after_bytes = locked_bytes});
     for (const auto& [slot, id] : pending) { *slot = out.backing.device_parent(id).data; }
     for (const auto& [matrix, id] : mxfp8) {
         const auto& parent = out.backing.device_parent(id);
@@ -596,6 +591,7 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
 
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
                             ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
+                            std::optional<std::uint64_t> locked_bytes,
                             const std::filesystem::path& routing_profile,
                             std::optional<std::uint64_t> expert_cache_bytes,
                             std::uint32_t max_context, int dense_bits, bool head_q6,
@@ -605,7 +601,7 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                             const ExpertRouteCounts& expert_counts) {
     const auto& c = reader.directory().component("text").config;
     const auto as = c.at("dim") == Flash::hidden ? &load_as<Flash> : &load_as<Nano>;
-    return as(reader, path, placement, host_bytes, routing_profile, expert_cache_bytes,
+    return as(reader, path, placement, host_bytes, locked_bytes, routing_profile, expert_cache_bytes,
               max_context, dense_bits, head_q6, mtp, draft_head, vision, stream_vision,
               host_embedding, device, observer, expert_split, expert_counts);
 }

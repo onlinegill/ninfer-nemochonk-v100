@@ -22,10 +22,10 @@ ninfer-serve --config configs/bonsai2.5-27b-mtp.ini
 | [OpenAI Chat Completions API](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html) | Send messages, use tools and control reasoning or token probabilities. |
 | [Images and video](https://iamwavecut.github.io/ninfer-all/docs/media.html) | Submit media, allow remote URLs and control image reuse. |
 | [Text completion and reranking](https://iamwavecut.github.io/ninfer-all/docs/completion.html) | Send a raw prompt, count tokens or rank documents. |
-| [Typed decision API](https://iamwavecut.github.io/ninfer-all/docs/decisions.html) | Classify inputs and read probabilities for each available answer. |
+| [Typed decision API](https://iamwavecut.github.io/ninfer-all/docs/decisions.html) | Read probabilities for up to 255 choices per question, including on tokenizers that group digits. |
 | [OpenAI Responses API](https://iamwavecut.github.io/ninfer-all/docs/responses.html) | Create a response, stream events and continue a conversation. |
 | [Anthropic Messages API](https://iamwavecut.github.io/ninfer-all/docs/messages.html) | Pass messages and tools to the Anthropic endpoint. |
-| [Grafts and adapters](https://iamwavecut.github.io/ninfer-all/docs/adapters.html) | Load a prompt prefix, apply LoRA weights or steer a response. |
+| [Grafts and adapters](https://iamwavecut.github.io/ninfer-all/docs/adapters.html) | Load a prompt prefix or set per-request LoRA scales on Qwen3.5-core and Mistral 5. |
 | [Server command reference](https://iamwavecut.github.io/ninfer-all/docs/server-options.html) | Set startup limits, storage, sampling and network options. |
 | [Server logs](https://iamwavecut.github.io/ninfer-all/docs/request-logs.html) | Interpret startup memory, request timing and errors. |
 | [Server context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html) | Select a cache tier and control prefix reuse. |
@@ -97,6 +97,8 @@ allocated, and media requests and token-count requests fail with HTTP 400 `visio
 `--vision` when the server must accept image or video input. Speculative residency is likewise
 frozen by `--spec mtp|dflash|dflash2` and `--draft-tokens`; omitting `--spec` loads no speculative backend,
 except for the artifacts that draft by default ([`--spec`](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#server-options); `--spec none` turns that off).
+[Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafting) with its drafter uses 7 DFlash2 drafts at
+`--max-concurrency 1` on a single Ampere or newer GPU and 4 on other setups at concurrency 1 or 2.
 A selected backend also loads the artifact's optimized proposal head when it stores one
 (`--full-draft-head` keeps the full output head instead). DFlash on 35B-A3B and DFlash2 on
 Qwen3.8-27B can be combined with `--vision`; each accelerates generated-text decode after multimodal prefill, while Vision encode

@@ -23,6 +23,9 @@ struct RankContext;
 struct ExpertExtent {
     std::size_t file = 0;
     std::uint64_t offset = 0, bytes = 0;
+    // The extent's bytes in ordinary host memory (MaterializedArtifact::locked_bytes): staged copies
+    // and the CPU take them from there instead of reading the file. Null: read from the file.
+    const std::byte* memory = nullptr;
 };
 struct ExpertBlob {
     const void* pinned = nullptr;
@@ -102,7 +105,14 @@ struct ExpertDeliveryOptions {
     // prime(): a profile expert placed in a slot that has no copy in host memory (the pinned block
     // left it to this cache) keeps the slot: the tier never takes it as a victim.
     bool lock_primed = false;
-    std::uint64_t staging_bytes = 128ULL << 20; // disk only, two pinned halves
+    // What else the owner placed on the device, for an error that finds it short: "12,288 MiB of
+    // weights, 9,216 MiB of attention caches for 393,216 positions".
+    std::string residents;
+    // Disk only: the two pinned halves that reads of the artifact's files fill while the other's
+    // copies run.
+    std::uint64_t staging_bytes = 16ULL << 20;
+    // Disk only: the two halves of the direct path's device window (core/expert_direct.h).
+    std::uint64_t direct_bytes = 128ULL << 20;
     // Disk only: a drive mirror and the direct path (core/expert_disk.h).
     ExpertDiskReads disk{};
     // Whole-layer device windows that hold the experts the cache does not. Two let the next layer
@@ -132,6 +142,12 @@ struct ExpertDeliveryOptions {
     // graphs); without, only the host waits for them.
     bool device_waits = true;
 };
+// ExpertDeliveryOptions::residents from what the owner placed on the device: its share of the
+// weights and, where the owner sizes them before the delivery, its attention caches and workspace
+// (0 leaves one out).
+[[nodiscard]] std::string expert_residents(std::uint64_t weight_bytes, std::uint64_t cache_bytes = 0,
+                                           std::uint64_t workspace_bytes = 0);
+
 struct ExpertDeliveryStats {
     std::uint64_t requests = 0, routes = 0, hits = 0, misses = 0, evictions = 0;
     std::uint64_t pairs = 0, pair_hits = 0, admissions = 0;

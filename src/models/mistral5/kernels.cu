@@ -96,11 +96,50 @@ __device__ __forceinline__ void take(const Read& read, const float4 (&v)[3][kTur
     }
 }
 
-// Block t: token t's three streams, written when Writes, then read `Reads` times (connect()).
-template <class G, bool Writes, int Reads>
+// Token t's update u without its directions (Directions), unless every scale of its sequence is
+// zero: each direction's coefficient from the same u, then the subtractions. The scales are the
+// same for the whole block.
+template <class G>
+__device__ __forceinline__ void remove_directions(float4 (&u)[kTurns<G>], const Directions& d,
+                                                  int t) {
+    constexpr int T = G::threads, turns = kTurns<G>;
+    __shared__ float coefficient[write_directions];
+    const float* scales = d.scales + std::int64_t(d.rows[t / d.row_width]) * d.adapters;
+    bool steered        = false;
+    for (int e = 0; e < d.count; ++e) { steered = steered || scales[d.owner[e]] != 0.f; }
+    if (!steered) { return; }
+    const auto* unit = reinterpret_cast<const float4*>(d.unit);
+    for (int e = 0; e < d.count; ++e) {
+        const float scale = scales[d.owner[e]];
+        float dot         = 0.f;
+        if (scale != 0.f) {
+#pragma unroll
+            for (int j = 0; j < turns; ++j) {
+                const float4 q = unit[e * (G::hidden / 4) + j * T + threadIdx.x];
+                dot += q.x * u[j].x + q.y * u[j].y + q.z * u[j].z + q.w * u[j].w;
+            }
+            dot = scale * d.factor[e] * reduce(dot);
+        }
+        if (threadIdx.x == 0) { coefficient[e] = dot; }
+    }
+    __syncthreads();
+    for (int e = 0; e < d.count; ++e) {
+        const float c = coefficient[e];
+        if (c == 0.f) { continue; }
+#pragma unroll
+        for (int j = 0; j < turns; ++j) {
+            const float4 q = unit[e * (G::hidden / 4) + j * T + threadIdx.x];
+            u[j].x -= c * q.x, u[j].y -= c * q.y, u[j].z -= c * q.z, u[j].w -= c * q.w;
+        }
+    }
+}
+
+// Block t: token t's three streams, written when Writes (the update without its directions when
+// Steers), then read `Reads` times (connect()).
+template <class G, bool Writes, int Reads, bool Steers = false>
 __global__ void __launch_bounds__(G::threads)
     connect_kernel(float* r, Weight write, Weight retain, const B* update, const B* extra,
-                   Read first, Read second) {
+                   Read first, Read second, Directions directions) {
     constexpr int hidden = G::hidden, T = G::threads, turns = kTurns<G>;
     const std::int64_t pos = std::int64_t(blockIdx.x) * hidden;
     auto* at               = reinterpret_cast<float4*>(r + 3 * pos) + threadIdx.x;
@@ -116,9 +155,19 @@ __global__ void __launch_bounds__(G::threads)
         for (int j = 0; j < turns; ++j) {
             const int i = j * T + threadIdx.x;
             x[j]        = quad(update + pos, i);
-            if (extra) {
+            if (!Steers && extra) {
                 const float4 e = quad(extra + pos, i);
                 x[j].x += e.x, x[j].y += e.y, x[j].z += e.z, x[j].w += e.w;
+            }
+        }
+        if constexpr (Steers) {
+            remove_directions<G>(x, directions, blockIdx.x);
+            if (extra) {
+#pragma unroll
+                for (int j = 0; j < turns; ++j) {
+                    const float4 e = quad(extra + pos, j * T + threadIdx.x);
+                    x[j].x += e.x, x[j].y += e.y, x[j].z += e.z, x[j].w += e.w;
+                }
             }
         }
 #pragma unroll
@@ -481,7 +530,7 @@ __device__ __forceinline__ float heads_sum(float d0, float d1) {
 // room for four blocks on a Turing SM (four heads a block took 40% longer on the Quadro RTX 6000).
 constexpr int kHeads = 2;
 
-// Block (token, kHeads heads, piece), on the cards without the tensor-core kernel: the piece's
+// Block (token, kHeads heads, piece), for the calls attend_tiles leaves: the piece's
 // share of the token's positions, index_top / gridDim.y of them, for heads that share each key and
 // value row the block loads and widens. A lane holds eight consecutive dimensions; a warp takes
 // every eighth position. One piece writes the rows; more leave their value sums, largest score and
@@ -704,17 +753,24 @@ void connect(float* streams, const Write& write, std::initializer_list<Read> rea
     if (reads.size() > 2 || (c && !write.update)) {
         throw std::invalid_argument("mistral5 connect: a write needs its update, at most two reads");
     }
+    const Directions* d = c ? write.directions : nullptr;
+    if (d && (d->count < 1 || d->count > write_directions || d->adapters < 1 || d->row_width < 1)) {
+        throw std::invalid_argument("mistral5 connect: a write removes 1 to 32 directions");
+    }
     const auto launch = [&](auto kernel) {
         kernel<<<n, G::threads, 0, stream>>>(streams, c ? c->write : nullptr,
                                              c ? c->retention : nullptr, write.update, write.extra,
-                                             first, second);
+                                             first, second, d ? *d : Directions{});
     };
-    switch (reads.size() + (c ? 3 : 0)) {
+    switch (reads.size() + (c ? 3 : 0) + (d ? 3 : 0)) {
     case 1: launch(connect_kernel<G, false, 1>); break;
     case 2: launch(connect_kernel<G, false, 2>); break;
     case 3: launch(connect_kernel<G, true, 0>); break;
     case 4: launch(connect_kernel<G, true, 1>); break;
     case 5: launch(connect_kernel<G, true, 2>); break;
+    case 6: launch(connect_kernel<G, true, 0, true>); break;
+    case 7: launch(connect_kernel<G, true, 1, true>); break;
+    case 8: launch(connect_kernel<G, true, 2, true>); break;
     default: return;
     }
     CUDA_CHECK(cudaGetLastError());
@@ -755,8 +811,16 @@ void linear_fp32(Weight weights, const B* x, void* y, int stride, int rows, int 
 
 bool fp16_products() { return ops::detail::sm70::takes_bf16_product(); }
 
-void linear_fp16(Weight weights, const B* x, void* y, int stride, int rows, int cols, int n,
-                 bool fp32, void* space, cudaStream_t stream) {
+void to_half(B* words, std::int64_t values, cudaStream_t stream) {
+    const std::int64_t pairs = values / 2;
+    const int blocks         = int(std::min<std::int64_t>((pairs + 255) / 256, 4096));
+    auto* in_place           = reinterpret_cast<unsigned*>(words);
+    half_kernel<<<blocks, 256, 0, stream>>>(in_place, in_place, pairs);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void linear_fp16(Weight weights, bool half_weights, const B* x, void* y, int stride, int rows,
+                 int cols, int n, bool fp32, void* space, cudaStream_t stream) {
     namespace sm70              = ops::detail::sm70;
     constexpr std::size_t bytes = std::size_t(product_space) * sizeof(float);
     const std::size_t slab      = std::size_t(sm70::slab_rows(rows, cols));
@@ -774,11 +838,15 @@ void linear_fp16(Weight weights, const B* x, void* y, int stride, int rows, int 
     void* rest = static_cast<std::byte*>(space) + sm70::activation_bytes(cols, tokens);
     const auto* w = static_cast<const unsigned*>(weights);
     const auto half = [&](int row0, int count, __half* to) {
+        if (half_weights) {
+            return reinterpret_cast<const __half*>(w + std::int64_t(row0) * cols / 2);
+        }
         const std::int64_t words = std::int64_t(count) * cols / 2;
         const int blocks         = int(std::min<std::int64_t>((words + 255) / 256, 4096));
         half_kernel<<<blocks, 256, 0, stream>>>(w + std::int64_t(row0) * cols / 2,
                                                 reinterpret_cast<unsigned*>(to), words);
         CUDA_CHECK(cudaGetLastError());
+        return static_cast<const __half*>(to);
     };
     for (int t = 0; t < n; t += tokens) {
         const int m  = std::min(tokens, n - t);
@@ -808,19 +876,19 @@ void route(const float* logits, Weight bias, int* ids, float* weights, int n, in
 template <class G>
 void moe(const Layer& l, const void* const* table, const int* ids, const float* weights,
          const B* input, B* intermediate, B* products, B* result, void* workspace, int n,
-         int routes, cudaStream_t stream) {
+         int routes, cudaStream_t stream, bool fast) {
     expert_products<G>(l, table, experts, ids, input, intermediate, products, workspace, n, routes,
-                       stream);
+                       stream, fast);
     combine<G>(l, products, weights, result, n, routes, stream);
 }
 
 template <class G>
 void expert_products(const Layer& l, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     int routes, cudaStream_t stream) {
+                     int routes, cudaStream_t stream, bool fast) {
     if (n * routes >= grouped_pairs) {
         grouped_experts<G>(l, table, count, ids, input, intermediate, products, workspace, n,
-                           routes, stream);
+                           routes, stream, fast);
     } else {
         narrow_experts<G>(l, table, count, ids, input, intermediate, products, n, routes, stream);
     }
@@ -1040,32 +1108,12 @@ __global__ void vision_act_kernel(B* gate, const B* up, int count) {
 __global__ void merge_kernel(const B* x, B* out, int grid_width) {
     int cell = blockIdx.x;
     int base = (cell / (grid_width / 2)) * 2 * grid_width + (cell % (grid_width / 2)) * 2;
-    for (int i = threadIdx.x; i < vision_dim; ++i) {
+    for (int i = threadIdx.x; i < vision_dim; i += blockDim.x) {
         for (int j = 0; j < 4; ++j) {
             out[(cell * vision_dim + i) * 4 + j] =
                 x[(base + j / 2 * grid_width + j % 2) * vision_dim + i];
         }
     }
-}
-
-// Older devices use an online softmax, one warp per output head.
-__global__ void vision_simt(const B* q, const B* k, const B* v, B* out, int n) {
-    int lane = threadIdx.x % 32, head = (blockIdx.x * 4 + threadIdx.x / 32);
-    int base  = head * 128;
-    float sum = 0, high = -FLT_MAX, z[4] = {};
-    for (int t = 0; t < n; ++t) {
-        int at    = t * vision_dim + (head % 16) * 128;
-        float dot = 0;
-        for (int j = 0; j < 4; ++j) {
-            dot += get(q, base + 32 * j + lane) * get(k, at + 32 * j + lane);
-        }
-        dot        = warp_sum(dot) * rsqrtf(128.f);
-        float next = fmaxf(dot, high), weight = expf(dot - next), decay = expf(high - next);
-        sum = sum * decay + weight;
-        for (int j = 0; j < 4; ++j) { z[j] = z[j] * decay + weight * get(v, at + 32 * j + lane); }
-        high = next;
-    }
-    for (int j = 0; j < 4; ++j) { out[base + 32 * j + lane] = __float2bfloat16_rn(z[j] / sum); }
 }
 
 template <class G>
@@ -1106,11 +1154,6 @@ void vision_merge(const B* x, B* out, int n, int grid_width, cudaStream_t stream
     CUDA_CHECK(cudaGetLastError());
 }
 
-void vision_attention_simt(const B* q, const B* k, const B* v, B* out, int n, cudaStream_t stream) {
-    vision_simt<<<n * 4, 128, 0, stream>>>(q, k, v, out, n);
-    CUDA_CHECK(cudaGetLastError());
-}
-
 template <class G>
 void overlay(float* streams, const B* vectors, int n, cudaStream_t stream) {
     overlay_kernel<G><<<n, 256, 0, stream>>>(streams, vectors);
@@ -1135,9 +1178,9 @@ void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream) {
     template void route<G>(const float*, Weight, int*, float*, int, int, cudaStream_t,            \
                            const ExpertRouteBias&);                                               \
     template void moe<G>(const Layer&, const void* const*, const int*, const float*, const B*,    \
-                         B*, B*, B*, void*, int, int, cudaStream_t);                              \
+                         B*, B*, B*, void*, int, int, cudaStream_t, bool);                        \
     template void expert_products<G>(const Layer&, const void* const*, int, const int*,           \
-                                     const B*, B*, B*, void*, int, int, cudaStream_t);            \
+                                     const B*, B*, B*, void*, int, int, cudaStream_t, bool);      \
     template void combine<G>(const Layer&, const B*, const float*, B*, int, int, cudaStream_t);   \
     template void delta<G>(const Layer&, Delta, B*, float*, void*, int, Trail, cudaStream_t);     \
     template void attend<G>(Attention, void*, const int*, int, int, float*, int, cudaStream_t);   \

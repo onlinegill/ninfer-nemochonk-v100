@@ -95,6 +95,7 @@ struct Model {
 bool is_mistral5(const artifact::Reader& reader);
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
                             ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
+                            std::optional<std::uint64_t> locked_bytes,
                             const std::filesystem::path& routing_profile,
                             std::optional<std::uint64_t> expert_cache_bytes,
                             std::uint32_t max_context, int dense_bits, bool head_q6,

@@ -331,6 +331,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.rope_scaling_factor           = options.rope_scaling_factor;
     engine_options.rope_scaling_original_context = options.rope_scaling_original_context;
     engine_options.structured_output        = options.structured_output;
+    engine_options.prompt_logprobs          = options.prompt_logprobs;
     engine_options.concurrent_prefill       = options.concurrent_prefill;
     engine_options.recover_invariant_failures = options.recover_invariant_failures;
     engine_options.thinking_budget_message  = options.thinking_budget_message;
@@ -346,6 +347,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.nvfp4_w4a8_int           = options.nvfp4_w4a8_int;
     engine_options.nvfp4_w4a16              = options.nvfp4_w4a16;
     engine_options.prefill_cublas           = options.prefill_cublas;
+    engine_options.fast_prefill             = options.fast_prefill;
     engine_options.prefill_cublas_projections = options.prefill_cublas_projections;
     engine_options.speculative              = options.speculative;
     engine_options.gumbel_sampling          = options.gumbel_sampling;
@@ -946,6 +948,7 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     outcome.text                = std::move(result.content);
     outcome.reasoning           = std::move(result.reasoning);
     outcome.content_logprobs    = std::move(result.content_logprobs);
+    outcome.prompt_logprobs     = std::move(result.prompt_logprobs);
     outcome.branches            = std::move(result.branches);
     outcome.prompt_tokens       = static_cast<int>(result.prompt.prompt_tokens);
     outcome.completion_tokens   = static_cast<int>(result.generated_token_ids.size());

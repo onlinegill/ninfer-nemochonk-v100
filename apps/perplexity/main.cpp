@@ -113,12 +113,15 @@ struct Options {
     bool mlp_a8_decode                  = false;
     bool prefill_a8                     = true;
     bool prefill_cublas                 = false;
+    bool fast_prefill                   = false;
     bool prefill_cublas_projections     = true;
     bool fast_prefill_kernel            = false;
     // NVFP4 W4A8 (int8 tensor cores): the family needs the model layer's admission flag, the same
     // one the CLI exposes. Without it scoring silently runs the A16 route, which is a different
     // numerical path and cannot answer a route-quality question.
     bool nvfp4_w4a8_int                 = false;
+    // NVFP4 weights on the dequantising A16 routes of a native-FP4 card, as the CLI's flag.
+    bool nvfp4_w4a16                    = false;
     // FP8 A8 on sm_89 cards where the shape is registered; the same flag the CLI exposes. Without
     // it an sm_89 load demotes every stored A8 permission to its A16 route.
     bool ada_fp8                        = false;
@@ -166,8 +169,12 @@ std::string usage_text() {
            "       (--no-prefill-a8 is the opposite: scoring runs the prefill phase, so this is\n"
            "        how the integer prefill routes' perplexity cost is measured)\n"
            "       [--prefill-cublas [--no-prefill-cublas-projections]] [--fast-prefill-kernel]\n"
+           "       [--fast-prefill]    (the lossy prompt routes past the defaults; scoring runs\n"
+           "        the prompt phase, so this is how their perplexity cost is measured)\n"
            "       [--nvfp4-w4a8-int]   (NVFP4 weights on the int8 tensor cores; --linear-routes\n"
            "        is the NINFER_LINEAR_ROUTES env, legacy=own MMQ, unified=grouped mainloop)\n"
+           "       [--nvfp4-w4a16]     (NVFP4 weights on the A16 routes of a native-FP4 card\n"
+           "        instead of W4A4; wins over --nvfp4-w4a8-int)\n"
            "       [--ada-fp8]         (FP8 A8 routes on sm_89 cards where the shape is\n"
            "        registered; a build without the sm_89 A8 unit refuses the flag)\n"
            "       (--prefill-cublas scores through the cuBLAS prefill route, which is how its\n"
@@ -238,6 +245,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                    [&](bool on) { out.fast_prefill_kernel = on; })) {
         } else if (ninfer::product::switch_option(option, "nvfp4-w4a8-int",
                                                    [&](bool on) { out.nvfp4_w4a8_int = on; })) {
+        } else if (ninfer::product::switch_option(option, "nvfp4-w4a16",
+                                                   [&](bool on) { out.nvfp4_w4a16 = on; })) {
         } else if (ninfer::product::switch_option(option, "ada-fp8",
                                                    [&](bool on) { out.ada_fp8 = on; })) {
         } else if (option == "--kv-dtype") {
@@ -274,10 +283,11 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             } else if (dtype == "mxfp8") {
                 out.kv = ninfer::KvCacheStorage::Mxfp8;
             } else {
-                usage_error("--kv-dtype must be bf16, fp16 (Flash-Next, Gemma 4, Flint), int8, "
+                usage_error("--kv-dtype must be bf16, fp16 (Flash-Next, Gemma 4, Flint, Muse Glimmer), "
+                            "int8, "
                             "fp8, rk8v4, rk4v4, "
                             "rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p, sk4v4, sk4v2, sk2v2 or mxfp8 "
-                            "(Inkling 2)");
+                            "(Inkling 2, Flint, Muse Glimmer, Mistral 5 Nano)");
             }
         } else if (option == "--qsa-indexer-dtype") {
             const auto dtype =
@@ -394,6 +404,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                    [&](bool on) { out.prefill_a8 = on; })) {
         } else if (ninfer::product::switch_option(option, "prefill-cublas",
                                                    [&](bool on) { out.prefill_cublas = on; })) {
+        } else if (ninfer::product::switch_option(option, "fast-prefill",
+                                                   [&](bool on) { out.fast_prefill = on; })) {
         } else if (ninfer::product::switch_option(option, "prefill-cublas-projections",
                                                    [&](bool on) { out.prefill_cublas_projections = on; })) {
         } else if (option == "--log-level") {
@@ -595,9 +607,11 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.mlp_a8_decode    = options.mlp_a8_decode;
     engine_options.prefill_a8       = options.prefill_a8;
     engine_options.prefill_cublas   = options.prefill_cublas;
+    engine_options.fast_prefill     = options.fast_prefill;
     engine_options.prefill_cublas_projections = options.prefill_cublas_projections;
     engine_options.fast_prefill_kernel        = options.fast_prefill_kernel;
     engine_options.nvfp4_w4a8_int             = options.nvfp4_w4a8_int;
+    engine_options.nvfp4_w4a16                = options.nvfp4_w4a16;
     engine_options.ada_fp8                    = options.ada_fp8;
     engine_options.startup_observer = startup_log.observer();
     engine_options.diagnostic_observer        = ninfer::product::engine_diagnostic_observer(logger);
@@ -781,6 +795,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"rope_yarn_factor", options.rope_yarn_factor},
           {"rope_scaling_factor", options.rope_scaling_factor},
           {"rope_scaling_original_context", options.rope_scaling_original_context},
+          {"fast_prefill", options.fast_prefill},
           {"fast_prefill_kernel", options.fast_prefill_kernel},
           {"stride_tokens", options.disjoint ? options.context : options.stride},
           {"windows", options.disjoint ? "disjoint" : "sliding"},

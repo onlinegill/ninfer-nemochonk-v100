@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 
 namespace ninfer::models::mistral5::kernels {
 
@@ -34,18 +35,48 @@ void vision_norm(B* x, const B* update, Weight norm, B* out, int n, cudaStream_t
 void vision_rope(B* q, B* k, int n, int grid_width, cudaStream_t stream);
 void vision_activation(B* gate, const B* up, int count, cudaStream_t stream);
 void vision_merge(const B* x, B* out, int n, int grid_width, cudaStream_t stream);
-void vision_attention_simt(const B* q, const B* k, const B* v, B* out, int n, cudaStream_t stream);
 template <class G>
 void overlay(float* streams, const B* vectors, int n, cudaStream_t stream);
 template <class G>
 void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream);
 template <class G>
 void embed(const int* tokens, Weight embedding, float* streams, int n, cudaStream_t stream);
+// The most directions a write removes (Directions::count): four for each of eight LoRA adapters.
+inline constexpr int write_directions = 32;
+// The LoRA directions a write removes from its update (lora.h). Row t belongs to sequence
+// rows[t / row_width], whose scale for adapter a is scales[sequence * adapters + a]. Direction e
+// (FP32 unit[e * hidden...], factor[e], adapter owner[e]) removes
+// scale * factor[e] * (unit_e . u) unit_e from the update u, all of them from the same u.
+struct Directions {
+    const float* unit         = nullptr;
+    const float* factor       = nullptr;
+    const std::int32_t* owner = nullptr;
+    int count                 = 0; // 1 to write_directions
+    const float* scales       = nullptr;
+    int adapters              = 0;
+    const std::int32_t* rows  = nullptr;
+    int row_width             = 1;
+};
+// A write of the wide residual: each stream kept by its retention gate plus `update` (and `extra`,
+// when given) by its write gate. With `directions`, the update loses its directions in FP32
+// before `extra` joins it; a row whose sequence's scales are all zero writes what the plain write
+// writes, bit for bit.
+struct Write {
+    const Connection* connection = nullptr;
+    const B* update              = nullptr;
+    const B* extra               = nullptr;
+    const Directions* directions = nullptr;
+};
+// A read of the wide residual: the streams mixed by sigmoid(logit), normalized by `norm`, in `out`.
+struct Read {
+    Weight logit{}, norm{};
+    B* out = nullptr;
+};
+// The write (none without a connection), then up to two reads of the written streams, in one pass
+// a token: a layer's last write and the next layer's reads take one kernel.
 template <class G>
-void read(const float* streams, Weight logit, Weight norm, B* x, int n, cudaStream_t stream);
-template <class G>
-void write(float* streams, const Connection& connection, const B* update, const B* extra, int n,
-           cudaStream_t stream);
+void connect(float* streams, const Write& write, std::initializer_list<Read> reads, int n,
+             cudaStream_t stream);
 // The BF16 product of a wide call where cuBLAS multiplies no BF16 matrices (below sm_80): tiles of
 // the weights and the inputs, widened in `space` (product_space values), in FP32 SGEMMs. Token t's
 // rows start at value t * stride of `y`.
@@ -56,12 +87,16 @@ void linear_fp32(Weight weights, const B* x, void* y, int stride, int rows, int 
 // Whether wide calls on the current device take linear_fp16(): Volta and Turing, whose tensor cores
 // multiply FP16 and not BF16.
 bool fp16_products();
+// BF16 values to FP16 in place, saturating at +-65504, as linear_fp16() converts its weights: a
+// matrix decoded once for several wide calls. `values` is even.
+void to_half(B* words, std::int64_t values, cudaStream_t stream);
 // linear_fp32() on FP16 tensor cores (ops/linear/sm70/sm70_gemm.h): the inputs and a slab of
-// weight rows converted to FP16 in `space` (product_space floats), multiplied by cuBLAS with FP32
-// sums. Values below FP16's normal range keep its absolute precision (2^-25); inputs beyond its
-// range add back in FP32 what saturation took. Columns are even.
-void linear_fp16(Weight weights, const B* x, void* y, int stride, int rows, int cols, int n,
-                 bool fp32, void* space, cudaStream_t stream);
+// weight rows converted to FP16 in `space` (product_space floats), or the weights as to_half() left
+// them (`half_weights`), multiplied by cuBLAS with FP32 sums. Values below FP16's normal range keep
+// its absolute precision (2^-25); inputs beyond its range add back in FP32 what saturation took.
+// Columns are even.
+void linear_fp16(Weight weights, bool half_weights, const B* x, void* y, int stride, int rows,
+                 int cols, int n, bool fp32, void* space, cudaStream_t stream);
 void activate(B* x, int count, cudaStream_t stream);
 // The `routes` experts of each token (`selected` as trained, up to most_selected with
 // --experts-per-token) by score (Flash: by logit) and bias, weighted by their scores over the
@@ -76,7 +111,7 @@ void route(const float* logits, Weight bias, int* ids, float* weights, int n, in
 template <class G>
 void moe(const Layer& layer, const void* const* table, const int* ids, const float* weights,
          const B* input, B* intermediate, B* products, B* result, void* workspace, int n,
-         int routes, cudaStream_t stream);
+         int routes, cudaStream_t stream, bool fast = false);
 template <class G>
 std::size_t expert_workspace_bytes(int n, int routes);
 // `table` (null: the layer's own experts on the device) holds `count` experts an alias, which the
@@ -86,11 +121,12 @@ template <class G>
 void narrow_experts(const Layer& layer, const void* const* table, int count, const int* ids,
                     const B* input, B* intermediate, B* products, int n, int routes,
                     cudaStream_t stream, bool sparse = false);
-// The products of a call, narrow or grouped by its pairs.
+// The products of a call, narrow or grouped by its pairs. `fast` (--fast-prefill's prompt calls):
+// on a card with E4M3 tensor cores, a grouped call's products in E4M3, lossy (experts_e4m3.cu).
 template <class G>
 void expert_products(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     int routes, cudaStream_t stream);
+                     int routes, cudaStream_t stream, bool fast = false);
 // The rows of the pairs whose expert lies in [first, last) from another rank's products.
 template <class G>
 void gather_rows(const B* rows, B* products, const int* ids, int first, int last, int n,
@@ -109,7 +145,21 @@ void combine(const Layer& layer, const B* products, const float* weights, B* res
 template <class G>
 void grouped_experts(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     int routes, cudaStream_t stream);
+                     int routes, cudaStream_t stream, bool fast = false);
+// grouped_experts' route for `fast` on a card with E4M3 tensor cores (experts_e4m3.cu): the pairs
+// grouped by expert as moe_sort_routes leaves them, `slots` blocks of active experts.
+template <class G>
+void e4m3_experts(const Layer& layer, const void* const* table, int count, const int* bounds,
+                  const int* sorted, const int* active, const int* active_count, int slots,
+                  const B* input, B* intermediate, B* products, int n, int routes,
+                  cudaStream_t stream);
+// grouped_experts' route for `fast` on the other cards of the Ampere tier (experts_i8.cu): int8
+// products, the pairs grouped as e4m3_experts takes them.
+template <class G>
+void i8_experts(const Layer& layer, const void* const* table, int count, const int* bounds,
+                const int* sorted, const int* active, const int* active_count, int slots,
+                const B* input, B* intermediate, B* products, int n, int routes,
+                cudaStream_t stream);
 
 struct Delta {
     B *q, *k, *v, *beta, *decay, *gate, *out;
@@ -187,15 +237,16 @@ int index_rows(int context, int n);
 template <class G>
 void select_positions(Attention a, const void* cache, const int* position, int limit, int rows, int n,
                       cudaStream_t stream);
-// The attention on tensor cores; false on a card without those instructions. A call of a few tokens
-// divides each token's positions, `parts` holding attention_parts values a token.
+// The attention on tensor cores; false on a card without those instructions, and on Turing for all
+// but E4M3 rows in calls of more than piece_tokens tokens. A call of a few tokens divides each
+// token's positions, `parts` holding attention_parts values a token.
 inline constexpr int attention_pieces = 16;
 template <class G>
 inline constexpr int attention_parts = attention_pieces * G::query_heads * (256 + 2);
 template <class G>
 bool attend_tiles(Attention a, const void* cache, const int* position, float* parts, int n,
                   cudaStream_t stream);
-// The cards without attend_tiles divide the positions of calls of up to piece_tokens tokens into
+// The calls attend_tiles leaves divide the positions of calls of up to piece_tokens tokens into
 // attention_pieces; merge_pieces makes the pieces' softmaxes one.
 inline constexpr int piece_tokens = 4;
 template <class G>
@@ -243,5 +294,8 @@ void decode(const Matrix& matrix, int first, int rows, int cols, B* out, cudaStr
 
 // BF16 rows [rows][cols] to the --dense-bits layout in `packed` (rows_bytes of it), at load.
 void quantize_rows(const B* in, int rows, int cols, int bits, void* packed, cudaStream_t stream);
+// out <- `values` BF16 values (a whole number of 32-value blocks) as ggml Q8_0 blocks of 34 bytes,
+// for --fast-prefill's integer products.
+void round_q8_0(const B* x, std::int64_t values, void* out, cudaStream_t stream);
 
 } // namespace ninfer::models::mistral5::kernels
