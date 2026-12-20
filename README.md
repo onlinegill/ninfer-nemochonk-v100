@@ -194,8 +194,7 @@ JSON responses with a grammar, which is what makes agent tool use reliable.
 
 ## Notes and caveats
 
-- Context: the model is native 1M, this runtime artifact caps at 262,144
-  tokens. That is a runtime limit, not a model limit.
+- Context: tested and running at **`--max-context 524288` (524K FP8 KV)** on Tesla V100 32 GB. Because `ninfer-serve` allocates sequence KV/state dynamically in 2 MiB pages beside an elastic expert cache, raising the ceiling from 262,144 to 524,288 increased the max state upper bound from 1,903 MiB to 3,535 MiB (`29.5 GiB` runtime) while keeping the exact same `20,282 MiB` expert cache and `543.5 MiB` free VRAM at idle.
 - Reasoning cannot be turned fully off on this model. Low is the practical
   floor and what we benchmarked. Asking for reasoning effort none still
   left 11 to 17 reasoning tokens on short replies in our test, even for a
