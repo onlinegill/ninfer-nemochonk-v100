@@ -18,7 +18,7 @@ artifact and run it with this runtime.
 
 ### 12-20-2026 Merge + N-gram Lookup A/B (Tesla V100 32 GB)
 
-Greedy `300 tok`, `temp=0.0`, port `8090`, vision overlay, 262,144 token context,
+Greedy `300 tok`, `temp=0.0`, port `8090`, vision overlay, 262,144 token context (verified up to **524,288 / 524K** FP8 KV with the elastic expert cache),
 experts in host memory (`--spec mtp --draft-tokens 3 --draft-min-p 0.5`). Server decode
 rates reported by `ninfer-serve`:
 
@@ -171,7 +171,7 @@ Best measured config. This is the one we run, vision included:
   --model-id nemochonk-nano \
   --host 0.0.0.0 --port 8090 \
   --expert-residency host \
-  --max-context 262144 \
+  --max-context 524288 \
   --max-concurrency 1 \
   --structured-output \
   --default-reasoning-effort low \
